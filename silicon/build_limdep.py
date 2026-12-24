@@ -77,6 +77,7 @@ WS_OUT_PATH = 224
 WS_RNG_STATE = 232
 WS_LL_TMP = 240
 WS_ITERS_TMP = 248
+WS_LNN = 256  # dedicated slot for Mode 6 ln(N) (never overwritten by WS_AUX)
 
 # Fixed-size scratch arrays inside WS (aligned to 64 bytes, 128 KiB total static arena)
 WS_H = 0x0400  # 52*52*8 = 21,632 B (ends 0x5880)
@@ -857,6 +858,56 @@ def _emit_lin_solve(asm: Arm64Asm) -> None:
     asm.ldp_post(21, 22, SP, 16)
     asm.ldp_post(19, 20, SP, 16)
     asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+    # In-place Cholesky SPD verification: _is_spd(x0=A_copy, x1=n) -> x0=0 (SPD) or 9 (non-PD)
+    asm.label("_is_spd")
+    asm.movz(9, 0)  # i = 0
+    asm.label("_spd_i")
+    asm.cmp(9, 1)
+    asm.b_cond("hs", "_spd_ok")
+    asm.movz(10, 0)  # j = 0
+    asm.label("_spd_j")
+    asm.cmp(10, 9)
+    asm.b_cond("hi", "_spd_i_next")
+    asm.madd(12, 9, 1, 10)
+    asm.ldr_d_reg_lsl3(0, 0, 12)  # sum = A[i, j]
+    asm.movz(11, 0)  # k = 0
+    asm.label("_spd_k")
+    asm.cmp(11, 10)
+    asm.b_cond("hs", "_spd_k_done")
+    asm.madd(13, 9, 1, 11)
+    asm.ldr_d_reg_lsl3(1, 0, 13)  # A[i, k]
+    asm.madd(14, 10, 1, 11)
+    asm.ldr_d_reg_lsl3(2, 0, 14)  # A[j, k]
+    asm.fmsub_d(0, 1, 2, 0)
+    asm.add_imm(11, 11, 1)
+    asm.b("_spd_k")
+    asm.label("_spd_k_done")
+    asm.cmp(9, 10)
+    asm.b_cond("eq", "_spd_diag")
+    asm.madd(13, 10, 1, 10)
+    asm.ldr_d_reg_lsl3(3, 0, 13)  # A[j, j]
+    asm.fdiv_d(0, 0, 3)
+    asm.str_d_reg_lsl3(0, 0, 12)
+    asm.add_imm(10, 10, 1)
+    asm.b("_spd_j")
+    asm.label("_spd_diag")
+    _emit_branch_if_nonfinite(asm, 0, 14, "_spd_fail")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("le", "_spd_fail")
+    asm.fsqrt_d(0, 0)
+    asm.str_d_reg_lsl3(0, 0, 12)
+    asm.add_imm(10, 10, 1)
+    asm.b("_spd_j")
+    asm.label("_spd_i_next")
+    asm.add_imm(9, 9, 1)
+    asm.b("_spd_i")
+    asm.label("_spd_ok")
+    asm.movz(0, 0)
+    asm.ret()
+    asm.label("_spd_fail")
+    asm.movz(0, 9)
     asm.ret()
 
 
@@ -2131,7 +2182,9 @@ def _emit_fit_tobit(asm: Arm64Asm) -> None:
     asm.fmul_d(3, 2, 2)  # sig^2
     asm.madd(12, 23, 26, 23)
     asm.ldr_d_reg_lsl3(4, 9, 12)  # v_hh
-    asm.ldr_d_lit(7, "c_zero")
+    _emit_branch_if_nonfinite(asm, 4, 13, "_tob_fail9")
+    asm.fcmp_d_zero(4)
+    asm.b_cond("le", "_tob_fail9")
     asm.ldr_d_lit(6, "c_two")
 
     asm.movz(12, 0)
@@ -2146,14 +2199,15 @@ def _emit_fit_tobit(asm: Arm64Asm) -> None:
     asm.fmul_d(0, 0, 0)
     asm.fmadd_d(1, 0, 4, 1)  # + bj^2*v_hh
     asm.fmul_d(1, 1, 3)  # * sig^2
-    asm.fmax_d(1, 1, 7)
+    _emit_branch_if_nonfinite(asm, 1, 13, "_tob_fail9")
+    asm.fcmp_d_zero(1)
+    asm.b_cond("le", "_tob_fail9")
     asm.fsqrt_d(1, 1)
     asm.str_d_reg_lsl3(1, 11, 12)
     asm.add_imm(12, 12, 1)
     asm.cmp(12, 23)
     asm.b_cond("lo", "_tob_se_loop")
 
-    asm.fmax_d(4, 4, 7)
     asm.fsqrt_d(4, 4)
     asm.fmul_d(4, 4, 3)  # se_sigma = sig^2 * sqrt(v_hh)
     asm.str_d(4, 10, 8)
@@ -2240,12 +2294,13 @@ def _emit_fit_heckman_2step(asm: Arm64Asm) -> None:
     asm.cbz(9, "_h2s_stage2")
     _ws_addr(asm, 10, WS_VG)
     _ws_addr(asm, 11, WS_EST)
-    asm.ldr_d_lit(1, "c_zero")
     asm.movz(12, 0)
     asm.label("_h2s_seg")
     asm.madd(13, 12, 25, 12)
     asm.ldr_d_reg_lsl3(0, 10, 13)
-    asm.fmax_d(0, 0, 1)
+    _emit_branch_if_nonfinite(asm, 0, 14, "_h2s_fail9")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("le", "_h2s_fail9")
     asm.fsqrt_d(0, 0)
     asm.str_d_reg_lsl3(0, 11, 12)
     asm.add_imm(12, 12, 1)
@@ -2580,7 +2635,9 @@ def _emit_fit_heckman_2step(asm: Arm64Asm) -> None:
     asm.cmp(14, 26)
     asm.b_cond("lo", "_h2s_se_r")
     asm.fmul_d(0, 0, 3)
-    asm.fmax_d(0, 0, 4)
+    _emit_branch_if_nonfinite(asm, 0, 15, "_h2s_fail9")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("le", "_h2s_fail9")
     asm.fsqrt_d(0, 0)
     asm.str_d_reg_lsl3(0, 10, 12)
     asm.add_imm(12, 12, 1)
@@ -3169,7 +3226,7 @@ def _emit_heckman_mle(asm: Arm64Asm) -> None:
     asm.b_cond("lo", "_hml_dir")
     _emit_branch_if_nonfinite(asm, 0, 11, "_hml_lm_start")
     asm.fcmp_d_zero(0)
-    asm.b_cond("gt", "_hml_ls_start")
+    asm.b_cond("ge", "_hml_ls_start")
 
     # LM damping loop
     asm.label("_hml_lm_start")
@@ -3216,7 +3273,7 @@ def _emit_heckman_mle(asm: Arm64Asm) -> None:
     asm.b_cond("lo", "_hml_lm_dir")
     _emit_branch_if_nonfinite(asm, 0, 11, "_hml_lm_next")
     asm.fcmp_d_zero(0)
-    asm.b_cond("gt", "_hml_ls_start")
+    asm.b_cond("ge", "_hml_ls_start")
     asm.label("_hml_lm_next")
     asm.ldr_d(0, SP, 16)
     asm.ldr_d_lit(1, "c_10")
@@ -3335,7 +3392,17 @@ def _emit_heckman_mle(asm: Arm64Asm) -> None:
     asm.bl("_heckman_mle_eval")
     asm.str_d(0, SP, 0)
 
-    # Invert negH -> WS_V -> se_out
+    # Verify negH is symmetric positive definite via Cholesky before inverting -> WS_V -> se_out
+    _ws_addr(asm, 0, WS_HWORK)
+    _ws_addr(asm, 1, WS_H)
+    asm.mul(2, 23, 23)
+    asm.lsl_imm(2, 2, 3)
+    asm.bl("_copy_mem")
+    _ws_addr(asm, 0, WS_HWORK)
+    asm.mov(1, 23)
+    asm.bl("_is_spd")
+    asm.cbnz(0, "_hml_fail9")
+
     _ws_addr(asm, 0, WS_V)
     asm.mul(1, 23, 23)
     asm.lsl_imm(1, 1, 3)
@@ -3357,12 +3424,13 @@ def _emit_heckman_mle(asm: Arm64Asm) -> None:
     asm.cbnz(0, "_hml_fail9")
 
     _ws_addr(asm, 9, WS_V)
-    asm.ldr_d_lit(1, "c_zero")
     asm.movz(10, 0)
     asm.label("_hml_se")
     asm.madd(11, 10, 23, 10)
     asm.ldr_d_reg_lsl3(0, 9, 11)
-    asm.fmax_d(0, 0, 1)
+    _emit_branch_if_nonfinite(asm, 0, 12, "_hml_fail9")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("le", "_hml_fail9")
     asm.fsqrt_d(0, 0)
     asm.str_d_reg_lsl3(0, 20, 10)
     asm.add_imm(10, 10, 1)
@@ -3479,7 +3547,8 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.b_cond("ls", "_val_m34")
     asm.cmp_imm(23, 5)
     asm.b_cond("eq", "_val_m5")
-    # Mode 6: flags <= 2, 1 <= n_reps <= MAX_SPECS
+    # Mode 6: K2 == 0, flags <= 2, 1 <= n_reps <= MAX_SPECS
+    asm.cbnz(26, "_bad_hdr")
     asm.cmp_imm(27, 2)
     asm.b_cond("hi", "_bad_hdr")
     asm.cbz(11, "_bad_hdr")
@@ -3495,6 +3564,7 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.b("_chk_fsize")
 
     asm.label("_val_m012")
+    asm.cbnz(26, "_bad_hdr")
     asm.add_imm(9, 25, 1)
     asm.mul(13, 24, 9)
     asm.lsl_imm(13, 13, 3)
@@ -3543,6 +3613,7 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.b_cond("hi", "_bad_hdr")
     asm.cmp_imm(27, 3)
     asm.b_cond("eq", "_val_m5_h")
+    asm.cbnz(26, "_bad_hdr")
     asm.add_imm(9, 25, 1)
     asm.mul(13, 24, 9)
     asm.lsl_imm(13, 13, 3)
@@ -3569,6 +3640,8 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.b("_chk_fsize")
 
     asm.label("_chk_dims_m7")
+    asm.cbnz(25, "_bad_hdr")
+    asm.cbnz(26, "_bad_hdr")
     asm.lsl_imm(13, 24, 3)
     asm.add_imm(13, 13, 64)
     asm.movz(14, 6)
@@ -3652,14 +3725,34 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.label("_bad_val")
     emit_exit(asm, 8)
 
-    # Allocate ONE anonymous RW arena via SYS_mmap (with carry check -> exit 6):
+    # Allocate ONE anonymous RW arena via SYS_mmap (overflow-checked + carry check -> exit 6):
     # Static WS_STATIC_SIZE + dynamic N_pad buffers + out_bytes!
     asm.label("_dom_ok")
+    # For Mode 6, validate every covariate mask: must be non-zero and < (1 << K1)
+    asm.cmp_imm(23, 6)
+    asm.b_cond("ne", "_masks_ok")
+    asm.add_imm(9, 21, 64)
+    asm.add_imm(10, 25, 1)
+    asm.mul(10, 24, 10)
+    asm.add(9, 9, 10, shift_lsl=3)  # masks ptr
+    asm.ldr(10, 21, 48)  # n_specs
+    asm.label("_val_masks_loop")
+    asm.ldr(11, 9, 0)
+    asm.cbz(11, "_bad_hdr")
+    asm.lsrv(12, 11, 25)  # mask >> K1 must be 0
+    asm.cbnz(12, "_bad_hdr")
+    asm.add_imm(9, 9, 8)
+    asm.subs_imm(10, 10, 1)
+    asm.b_cond("ne", "_val_masks_loop")
+
+    asm.label("_masks_ok")
     asm.add_imm(15, 24, 1)
     asm.lsr_imm(15, 15, 1)
     asm.lsl_imm(15, 15, 1)  # x15 = N_pad = (N + 1) & ~1
     # Total N_pad columns needed:
     # 1(s) + 1(y) + K1(X) + K2(Z) + 7(wt_unit,wt_buf,eta,r,h,lam,del) + (K1+1)(W_mat) = 10 + 2*K1 + K2
+    # Bounds guaranteed above: N_pad <= 1_000_000, K1 <= 24, K2 <= 24 -> max total < 710 MiB.
+    # Enforce explicit 2 GiB cap against any arithmetic wraparound before SYS_mmap.
     asm.lsl_imm(9, 25, 1)
     asm.add(9, 9, 26)
     asm.add_imm(9, 9, 10)
@@ -3670,6 +3763,9 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.mov_imm64(11, WS_STATIC_SIZE)
     asm.add(11, 11, 9)
     asm.add(11, 11, 10)  # total mmap size
+    asm.mov_imm64(12, 0x80000000)
+    asm.cmp(11, 12)
+    asm.b_cond("hi", "_bad_hdr")
     # Save x10(out_bytes), x14(n_out_f64), x15(N_pad) on stack across mmap syscall
     asm.stp_pre(10, 14, SP, -16)
     asm.stp_pre(15, 19, SP, -16)
@@ -3865,12 +3961,13 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.ldr(10, WS, WS_K1)
     _ws_addr(asm, 11, WS_V)
     _ws_addr(asm, 12, WS_EST)
-    asm.ldr_d_lit(1, "c_zero")
     asm.movz(13, 0)
     asm.label("_cp01_loop")
     asm.madd(14, 13, 10, 13)
     asm.ldr_d_reg_lsl3(0, 11, 14)
-    asm.fmax_d(0, 0, 1)
+    _emit_branch_if_nonfinite(asm, 0, 15, "_fail_9")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("le", "_fail_9")
     asm.fsqrt_d(0, 0)
     asm.add(14, 10, 13)
     asm.str_d_reg_lsl3(0, 9, 14)  # se
@@ -4175,13 +4272,12 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.ldr(19, WS, WS_NREPS)  # n_specs
     asm.ldr(24, WS, WS_K1)
     asm.ldr(27, WS, WS_FLAGS)
-    # lnN = ln((double)N) -> d15 (save in WS_AUX[0])
+    # lnN = ln((double)N) -> saved in dedicated WS_LNN slot (never clobbered by _fit_tobit WS_AUX!)
     asm.ldr(9, WS, WS_N)
     asm.scvtf_d_x(0, 9)
     asm.dup_2d_elem0(0, 0)
     asm.bl("_neon_log_2d")
-    _ws_addr(asm, 9, WS_AUX)
-    asm.str_d(0, 9, 0)  # lnN
+    asm.str_d(0, WS, WS_LNN)  # lnN
 
     # masks pointer = in_map + 64 + 8*N*(1+K1)
     asm.ldr(20, WS, WS_IN_MAP)
@@ -4277,8 +4373,7 @@ def _emit_start(asm: Arm64Asm) -> None:
     asm.fmul_d(4, 3, 0)  # -2*sll
     asm.ldr_d_lit(5, "c_two")
     asm.fmadd_d(5, 5, 1, 4)  # AIC
-    _ws_addr(asm, 10, WS_AUX)
-    asm.ldr_d(6, 10, 0)  # lnN
+    asm.ldr_d(6, WS, WS_LNN)  # lnN
     asm.fmadd_d(6, 6, 1, 4)  # BIC
     asm.lsl_imm(10, 22, 2)  # sp * 4
     asm.add(10, 21, 10, shift_lsl=3)

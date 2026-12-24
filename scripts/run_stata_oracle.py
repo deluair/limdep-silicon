@@ -1,4 +1,4 @@
-"""Run live StataNow SE on mm4 to generate exact 17-digit FP64 oracle for Mroz (1987).
+"""Run live StataNow SE to generate a double-precision reference oracle for Mroz (1987).
 
 Executes:
   1. Logit MLE (`logit`) + AME (`margins, dydx(*)`)
@@ -7,18 +7,26 @@ Executes:
   4. Heckman 2-Step (`heckman ..., twostep`) with exact Heckman-Greene asymptotic SEs
   5. Heckman Full MLE (`heckman ...`) in unconstrained (beta, gamma, athrho, lnsigma)
 
-Writes `data/stata_oracle.json` and cleans up temporary files on `mm4`.
+Writes `data/stata_oracle.json` and updates its SHA-256 entry in `data/manifest.json`
+(preserving all other pinned entries). Runs locally by default, or over SSH when
+`--ssh-host` / `STATA_SSH_HOST` is specified.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
+import os
 import pathlib
 import subprocess
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CSV_PATH = ROOT / "data" / "mroz.csv"
 ORACLE_PATH = ROOT / "data" / "stata_oracle.json"
+MANIFEST_PATH = ROOT / "data" / "manifest.json"
+DEFAULT_STATA_BIN = "/Applications/StataNow/StataSE.app/Contents/MacOS/stata-se"
 
 DO_SCRIPT = r"""
 clear all
@@ -29,7 +37,7 @@ import delimited "/tmp/limdep_mroz.csv", varnames(1) clear
 file open fh using "/tmp/limdep_stata_out.txt", write replace
 file write fh "STATA_VERSION " (c(stata_version)) _n
 
-* Helper program to dump matrix in 17-digit precision
+* Helper program to dump matrix in Stata double precision formatted with %24.17g
 capture program drop dump_est
 program define dump_est
     args fh name
@@ -38,17 +46,15 @@ program define dump_est
     local k = colsof(b)
     local names : colfullnames b
     file write `fh' "MODEL `name'" _n
-    capture local ll = e(ll)
-    if _rc == 0 & "`ll'" != "" {
-        file write `fh' "LL " %24.17g (`ll') _n
+    capture scalar __ll = e(ll)
+    if _rc == 0 & __ll < . {
+        file write `fh' "LL " %24.17g (__ll) _n
     }
     file write `fh' "N " (e(N)) _n
     file write `fh' "K " (`k') _n
     forvalues i = 1/`k' {
         local nm : word `i' of `names'
-        local bi = b[1, `i']
-        local sei = sqrt(V[`i', `i'])
-        file write `fh' "COEF " "`nm'" " " %24.17g (`bi') " " %24.17g (`sei') _n
+        file write `fh' "COEF " "`nm'" " " %24.17g (b[1, `i']) " " %24.17g (sqrt(V[`i', `i'])) _n
     }
 end
 
@@ -62,9 +68,7 @@ program define dump_margins
     file write `fh' "AME `name'" _n
     forvalues i = 1/`k' {
         local nm : word `i' of `names'
-        local bi = mb[1, `i']
-        local sei = sqrt(mV[`i', `i'])
-        file write `fh' "DYDX " "`nm'" " " %24.17g (`bi') " " %24.17g (`sei') _n
+        file write `fh' "DYDX " "`nm'" " " %24.17g (mb[1, `i']) " " %24.17g (sqrt(mV[`i', `i'])) _n
     }
 end
 
@@ -145,31 +149,71 @@ def parse_output(text: str) -> dict:
 
 
 def main() -> None:
-    try:
-        subprocess.run(["scp", "-q", str(CSV_PATH), "mm4:/tmp/limdep_mroz.csv"], check=True)
-        subprocess.run(
-            ["ssh", "mm4", "cat > /tmp/limdep_oracle.do"],
-            input=DO_SCRIPT,
-            text=True,
-            check=True,
-        )
-        subprocess.run(
-            [
-                "ssh",
-                "mm4",
-                "cd /tmp && /Applications/StataNow/StataSE.app/Contents/MacOS/stata-se -b -q do /tmp/limdep_oracle.do",
-            ],
-            check=True,
-        )
-        out = subprocess.check_output(["ssh", "mm4", "cat /tmp/limdep_stata_out.txt"], text=True)
-    finally:
-        subprocess.run(
-            ["ssh", "mm4", "rm -f /tmp/limdep_mroz.csv /tmp/limdep_oracle.do /tmp/limdep_oracle.log /tmp/limdep_stata_out.txt"],
-            check=False,
-        )
+    parser = argparse.ArgumentParser(description="Regenerate data/stata_oracle.json via StataNow SE.")
+    parser.add_argument(
+        "--ssh-host",
+        default=os.environ.get("STATA_SSH_HOST", ""),
+        help="Optional SSH host running StataNow SE (omit to run locally).",
+    )
+    parser.add_argument(
+        "--stata-bin",
+        default=os.environ.get("STATA_BIN", DEFAULT_STATA_BIN),
+        help="Path to the Stata CLI binary.",
+    )
+    args = parser.parse_args()
+
+    if args.ssh_host:
+        host = args.ssh_host
+        try:
+            subprocess.run(["scp", "-q", str(CSV_PATH), f"{host}:/tmp/limdep_mroz.csv"], check=True)
+            subprocess.run(
+                ["ssh", host, "cat > /tmp/limdep_oracle.do"],
+                input=DO_SCRIPT,
+                text=True,
+                check=True,
+            )
+            subprocess.run(
+                ["ssh", host, f"cd /tmp && {args.stata_bin} -b -q do /tmp/limdep_oracle.do"],
+                check=True,
+            )
+            out = subprocess.check_output(["ssh", host, "cat /tmp/limdep_stata_out.txt"], text=True)
+        finally:
+            subprocess.run(
+                [
+                    "ssh",
+                    host,
+                    "rm -f /tmp/limdep_mroz.csv /tmp/limdep_oracle.do /tmp/limdep_oracle.log /tmp/limdep_stata_out.txt",
+                ],
+                check=False,
+            )
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            local_csv = td_p / "limdep_mroz.csv"
+            local_do = td_p / "limdep_oracle.do"
+            local_out = td_p / "limdep_stata_out.txt"
+            local_csv.write_bytes(CSV_PATH.read_bytes())
+            script = DO_SCRIPT.replace("/tmp/limdep_mroz.csv", str(local_csv)).replace(
+                "/tmp/limdep_stata_out.txt", str(local_out)
+            )
+            local_do.write_text(script, encoding="utf-8")
+            subprocess.run([args.stata_bin, "-b", "-q", "do", str(local_do)], cwd=td, check=True)
+            out = local_out.read_text(encoding="utf-8")
 
     parsed = parse_output(out)
-    ORACLE_PATH.write_text(json.dumps(parsed, indent=2) + "\n", encoding="utf-8")
+    raw_bytes = (json.dumps(parsed, indent=2) + "\n").encode("utf-8")
+    ORACLE_PATH.write_bytes(raw_bytes)
+    if MANIFEST_PATH.is_file():
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        oracle_entry = {
+            "file": "data/stata_oracle.json",
+            "size_bytes": len(raw_bytes),
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "stata_version": parsed["stata_version"],
+        }
+        other = [e for e in manifest.get("files", []) if e.get("file") != "data/stata_oracle.json"]
+        manifest["files"] = [*other, oracle_entry]
+        MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Saved StataNow {parsed['stata_version']} oracle to {ORACLE_PATH}")
     for m, d in parsed["models"].items():
         print(f"  {m}: N={d['n']}, K={d['k']}, LL={d['ll']}")

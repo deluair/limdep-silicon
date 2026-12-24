@@ -1,13 +1,15 @@
-"""Interleaved 4-way benchmark & publication figure for limdep-silicon.
+"""Benchmark & publication figure generator for limdep-silicon.
 
 Compares:
   1. ARM64 NEON (`dist/limdep_arm64`, raw Mach-O, zero libc/libm)
   2. NEON-C (`baselines/c/limdep_c_simd`, clang -O3 -mcpu=native <arm_neon.h>)
   3. Scalar C + libm (`baselines/c/limdep_c`, clang -O3 -mcpu=native -lm)
-  4. Python (`statsmodels` + `scipy` / `numpy`)
+  4. Python (`statsmodels` + `scipy` / `numpy`), timed separately
 
-Writes exact receipts to `data/benchmark_results.json` and renders
-`assets/limdep_benchmark.png` for visual verification.
+Native engines run in 3-way interleaved trials with rotating order; Python runs
+separately with explicit trial counts recorded in `data/benchmark_results.json`.
+Renders `assets/limdep_benchmark.png` covering all 10 workloads and all 6
+deep-tail probe series.
 """
 
 from __future__ import annotations
@@ -22,12 +24,12 @@ import tempfile
 import time
 
 import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import statsmodels.api as sm
 from scipy.special import erfcx, log_ndtr, ndtr
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 from silicon.protocol import (
     MODE_BOOTSTRAP,
@@ -303,17 +305,19 @@ def make_plot(results: dict) -> None:
         }
     )
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.8), dpi=180)
-    fig.subplots_adjust(left=0.07, right=0.97, top=0.84, bottom=0.16, wspace=0.25)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 6.0), dpi=180)
+    fig.subplots_adjust(left=0.06, right=0.98, top=0.84, bottom=0.18, wspace=0.23)
 
-    # Panel A: 4-Way Compute Throughput (Batch & Single Workloads, log-scale ms)
+    # Panel A: All 10 Workloads (Single & Batch, log-scale ms)
     w_keys = [
-        ("boot1k_probit", "1k Probit\nBoot"),
         ("boot1k_tobit", "1k Tobit\nBoot"),
         ("boot1k_heck2s", "1k Heck2S\nBoot"),
+        ("boot1k_probit", "1k Probit\nBoot"),
+        ("boot1k_logit", "1k Logit\nBoot"),
         ("spec127_probit", "127-Spec\nSweep"),
         ("heckman_mle", "Heckman\nFull MLE"),
         ("tobit", "Tobit\n(ll=0)"),
+        ("heckman_2step", "Heckman\n2-Step"),
         ("probit", "Probit\n+ AME"),
         ("logit", "Logit\n+ AME"),
     ]
@@ -333,14 +337,14 @@ def make_plot(results: dict) -> None:
     ax1.set_yscale("log")
     ax1.set_ylim(0.06, 1500.0)
     ax1.set_xticks(x)
-    ax1.set_xticklabels(labels, fontsize=8.5)
+    ax1.set_xticklabels(labels, fontsize=7.6)
     ax1.set_ylabel("Compute-Only Median Time (ms, log scale)", fontsize=9.5, fontweight="bold")
-    ax1.set_title("A. 4-Way Compute Latency (Mroz 1987, N = 753)", fontsize=11, fontweight="bold", pad=10)
+    ax1.set_title("A. All 10 Workloads: Compute Latency (Mroz 1987, N = 753)", fontsize=10.8, fontweight="bold", pad=10)
     ax1.grid(axis="y", color="#1E293B", linestyle="--", linewidth=0.7)
     ax1.set_axisbelow(True)
-    ax1.legend(loc="upper right", fontsize=8, frameon=True, facecolor="#131A26", edgecolor="#263042")
+    ax1.legend(loc="upper right", fontsize=7.8, frameon=True, facecolor="#131A26", edgecolor="#263042")
 
-    # Annotate speedup vs Python above ARM64 bar on top workloads
+    # Annotate speedup vs Python above ARM64 bar
     for i, (av, pv) in enumerate(zip(arm_v, py_v, strict=True)):
         sp = pv / av
         ax1.text(
@@ -349,17 +353,19 @@ def make_plot(results: dict) -> None:
             f"{sp:.0f}×" if sp >= 10 else f"{sp:.1f}×",
             ha="center",
             va="bottom",
-            fontsize=7.6,
+            fontsize=7.0,
             color="#7DD3FC",
             fontweight="bold",
         )
 
-    # Panel B: Deep-Tail Accuracy of Raw ARM64 NEON Normal CDF / logPhi / IMR over z in [-30, +30]
+    # Panel B: Unfloored Deep-Tail Relative Error across ALL 6 probe series (z in [-30, +30])
     probe = results["tail_probe"]
     zs = np.array(probe["z_grid"])
-    ax2.semilogy(zs, np.maximum(probe["imr_rel_err"], 1e-17), label=r"Inverse Mills $\lambda(z)=\phi/\Phi$", color="#38BDF8", lw=1.6)
-    ax2.semilogy(zs, np.maximum(probe["logphi_rel_err"], 1e-17), label=r"$\ln\Phi(z)$", color="#A78BFA", lw=1.4, alpha=0.9)
-    ax2.semilogy(zs, np.maximum(probe["exp_rel_err"], 1e-17), label=r"NEON $\exp(z)$", color="#34D399", lw=1.2, alpha=0.85)
+    ax2.semilogy(zs, np.maximum(probe["Phi_rel_err"], 1e-17), label=r"$\Phi(z)$", color="#F59E0B", lw=1.4, alpha=0.9)
+    ax2.semilogy(zs, np.maximum(probe["logphi_rel_err"], 1e-17), label=r"$\ln\Phi(z)$ (unfloored)", color="#A78BFA", lw=1.4, alpha=0.9)
+    ax2.semilogy(zs, np.maximum(probe["imr_rel_err"], 1e-17), label=r"Inverse Mills $\lambda(z)=\phi/\Phi$", color="#38BDF8", lw=1.5)
+    ax2.semilogy(zs, np.maximum(probe["exp_rel_err"], 1e-17), label=r"NEON $\exp(z)$", color="#34D399", lw=1.1, alpha=0.85)
+    ax2.semilogy(zs, np.maximum(probe["ln_rel_err"], 1e-17), label=r"NEON $\ln(|z|+10^{-6})$", color="#F472B6", lw=1.0, alpha=0.8)
     ax2.axhline(1e-12, color="#F87171", linestyle=":", lw=1.1, label="1e-12 parity bar")
     ax2.axvline(-5.657, color="#475569", linestyle="--", lw=0.9)
     ax2.axvline(5.657, color="#475569", linestyle="--", lw=0.9)
@@ -368,10 +374,10 @@ def make_plot(results: dict) -> None:
     ax2.set_ylim(1e-17, 1e-10)
     ax2.set_xlim(-30.5, 30.5)
     ax2.set_xlabel("Standard Normal Argument z", fontsize=9.5, fontweight="bold")
-    ax2.set_ylabel("Relative Error vs SciPy erfcx / log_ndtr", fontsize=9.5, fontweight="bold")
-    ax2.set_title("B. Raw ARM64 NEON Deep-Tail Precision (Zero libm)", fontsize=11, fontweight="bold", pad=10)
+    ax2.set_ylabel("Unfloored Relative Error vs SciPy erfcx / log_ndtr", fontsize=9.5, fontweight="bold")
+    ax2.set_title("B. Raw ARM64 NEON Deep-Tail Precision (Zero libm)", fontsize=10.8, fontweight="bold", pad=10)
     ax2.grid(True, which="major", color="#1E293B", linestyle="--", linewidth=0.7)
-    ax2.legend(loc="upper right", fontsize=8, frameon=True, facecolor="#131A26", edgecolor="#263042")
+    ax2.legend(loc="upper right", fontsize=7.5, frameon=True, facecolor="#131A26", edgecolor="#263042")
 
     fig.suptitle(
         "limdep-silicon: Logit, Probit, Tobit & Heckman MLE in 32.4 KiB Raw ARM64 NEON (Apple M5)",
@@ -382,11 +388,11 @@ def make_plot(results: dict) -> None:
     )
     fig.text(
         0.5,
-        0.02,
-        "Labels in Panel A show ARM64 NEON compute speedup vs Python statsmodels/SciPy. "
-        "Native timings: CNTVCT_EL0 (24 MHz), interleaved trials; Mroz (1987, Econometrica), N=753.",
+        0.025,
+        "Panel A labels show ARM64 compute speedup vs Python. 3-way native interleaving via CNTVCT_EL0 normalized by CNTFRQ_EL0 "
+        "(24 MHz ARM64 SDK 14.0; 1 GHz C baselines); Python timed separately (Mroz 1987, N=753).",
         ha="center",
-        fontsize=8.2,
+        fontsize=8.0,
         color="#94A3B8",
     )
     fig.savefig(OUT_PNG, dpi=180)
@@ -404,15 +410,29 @@ def main() -> None:
     y_w = df["lwage"].fillna(0.0).to_numpy(dtype=np.float64)
     masks = [((1 << 7) | m) for m in range(1, 128)]
 
-    # 1. Exact parity summary vs StataNow 19.5 SE
+    # 1. Exact parity summary vs StataNow 19.5 SE + both C baselines
     r0 = run_binary(ARM_BIN, pack_single(MODE_LOGIT, y_inlf, X))
     r1 = run_binary(ARM_BIN, pack_single(MODE_PROBIT, y_inlf, X))
-    r2 = run_binary(ARM_BIN, pack_single(MODE_TOBIT, y_hours, X))
+    p_tob = pack_single(MODE_TOBIT, y_hours, X)
+    r2 = run_binary(ARM_BIN, p_tob)
+    r2_simd = run_binary(C_SIMD_BIN, p_tob)
+    r2_sc = run_binary(C_SCALAR_BIN, p_tob)
     r3 = run_binary(ARM_BIN, pack_heckman(MODE_HECKMAN_2STEP, y_inlf, y_w, Xh, Zh))
     r4 = run_binary(ARM_BIN, pack_heckman(MODE_HECKMAN_MLE, y_inlf, y_w, Xh, Zh))
 
     def _arr(d: dict, prefix: str, cols: list[str]) -> np.ndarray:
         return np.array([d[f"{prefix}:{c}"] for c in cols])
+
+    def _tobit_max_grad_beta(beta_v: np.ndarray, sigma_v: float) -> float:
+        pos = y_hours > 0.0
+        eta = (X @ beta_v) / sigma_v
+        g = np.zeros(X.shape[1])
+        g += (X[pos].T @ ((y_hours[pos] - X[pos] @ beta_v) / (sigma_v**2)))
+        g -= (X[~pos].T @ (_imr_py(-eta[~pos]) / sigma_v))
+        return float(np.max(np.abs(g)))
+
+    stata_tob_b = _arr(oracle["models"]["tobit"]["coefs"], "hours", MROZ_X_COLS + ["_cons"])
+    stata_tob_sig = math.sqrt(oracle["models"]["tobit"]["coefs"]["/var(e.hours)"])
 
     parity = {
         "logit": {
@@ -439,8 +459,7 @@ def main() -> None:
             "abs_dll": abs(r2.ll - oracle["models"]["tobit"]["ll"]),
             "max_rel_dbeta": float(
                 np.max(
-                    np.abs(r2.values[:8] - _arr(oracle["models"]["tobit"]["coefs"], "hours", MROZ_X_COLS + ["_cons"]))
-                    / np.maximum(np.abs(_arr(oracle["models"]["tobit"]["coefs"], "hours", MROZ_X_COLS + ["_cons"])), 1.0)
+                    np.abs(r2.values[:8] - stata_tob_b) / np.maximum(np.abs(stata_tob_b), 1.0)
                 )
             ),
             "rel_dvar": float(abs(r2.values[26] - oracle["models"]["tobit"]["coefs"]["/var(e.hours)"]) / oracle["models"]["tobit"]["coefs"]["/var(e.hours)"]),
@@ -456,6 +475,10 @@ def main() -> None:
                     / np.maximum(np.abs(np.array([oracle["ames"]["tobit"]["dydx"][c] for c in MROZ_X_COLS])), 1.0)
                 )
             ),
+            "max_grad_beta_arm": _tobit_max_grad_beta(r2.values[:8], float(r2.values[24])),
+            "max_grad_beta_stata": _tobit_max_grad_beta(stata_tob_b, stata_tob_sig),
+            "max_rel_diff_vs_c_simd": float(np.max(np.abs(r2.values - r2_simd.values) / np.maximum(np.abs(r2_simd.values), 1.0))),
+            "max_rel_diff_vs_c_scalar": float(np.max(np.abs(r2.values - r2_sc.values) / np.maximum(np.abs(r2_sc.values), 1.0))),
             "iters": r2.iters,
         },
         "heckman_2step": {
@@ -481,9 +504,16 @@ def main() -> None:
                     )
                 )
             ),
+            "max_dseg_vs_stata_twostep": float(
+                np.max(np.abs(r3.values[18:26] - _arr(oracle["models"]["heckman_2step"]["ses"], "inlf", MROZ_HECK_Z_COLS + ["_cons"])))
+            ),
+            "max_dseg_vs_stata_probit_tight": float(
+                np.max(np.abs(r3.values[18:26] - _arr(oracle["models"]["probit"]["ses"], "inlf", MROZ_HECK_Z_COLS + ["_cons"])))
+            ),
             "abs_drho": float(abs(r3.values[26] - oracle["models"]["heckman_2step"]["extra"]["rho"])),
             "abs_dsigma": float(abs(r3.values[27] - oracle["models"]["heckman_2step"]["extra"]["sigma"])),
             "abs_dlambda": float(abs(r3.values[28] - oracle["models"]["heckman_2step"]["extra"]["lambda"])),
+            "iters": r3.iters,
         },
         "heckman_mle": {
             "ll_arm": r4.ll,
@@ -521,20 +551,64 @@ def main() -> None:
         },
     }
 
-    # 2. Deep-tail probe grid for Panel B
+    # 2. Deep-tail probe: dense 6,001-pt summary (unfloored rel err & abs err) + 241-pt plot grid
+    zs_dense = np.linspace(-30.0, 30.0, 6001)
+    rp_d = run_binary(ARM_BIN, pack_probe(zs_dense))
+    mat_d = rp_d.values.reshape(-1, 6)
+    ref_d = {
+        "exp": np.exp(zs_dense),
+        "ln": np.log(np.abs(zs_dense) + 1e-6),
+        "phi": INV_SQRT_2PI * np.exp(-0.5 * zs_dense**2),
+        "Phi": ndtr(zs_dense),
+        "logPhi": log_ndtr(zs_dense),
+        "imr": np.where(
+            zs_dense <= 0.0,
+            SQRT_2_OVER_PI / erfcx(-zs_dense * INV_SQRT_2),
+            (INV_SQRT_2PI * np.exp(-0.5 * zs_dense**2)) / ndtr(zs_dense),
+        ),
+    }
+
+    def _err_summary(col: np.ndarray, ref: np.ndarray, mask: np.ndarray | None = None) -> dict:
+        m = (ref != 0.0) if mask is None else (mask & (ref != 0.0))
+        rel = np.abs(col[m] - ref[m]) / np.abs(ref[m])
+        idx = int(np.argmax(rel))
+        return {
+            "max_rel_err": float(rel[idx]),
+            "z_at_max_rel": float(zs_dense[m][idx]),
+            "max_abs_err": float(np.max(np.abs(col - ref))),
+        }
+
+    probe_summary = {
+        "grid_points": len(zs_dense),
+        "z_min": -30.0,
+        "z_max": 30.0,
+        "exp": _err_summary(mat_d[:, 0], ref_d["exp"]),
+        "ln": _err_summary(mat_d[:, 1], ref_d["ln"]),
+        "phi": _err_summary(mat_d[:, 2], ref_d["phi"]),
+        "Phi": _err_summary(mat_d[:, 3], ref_d["Phi"]),
+        "logPhi": _err_summary(mat_d[:, 4], ref_d["logPhi"]),
+        "logPhi_neg_tail": _err_summary(mat_d[:, 4], ref_d["logPhi"], zs_dense <= 0.0),
+        "imr": _err_summary(mat_d[:, 5], ref_d["imr"]),
+    }
+
     zs = np.linspace(-30.0, 30.0, 241)
     rp = run_binary(ARM_BIN, pack_probe(zs))
     mat = rp.values.reshape(-1, 6)
     ref_exp = np.exp(zs)
+    ref_ln = np.log(np.abs(zs) + 1e-6)
     ref_phi = INV_SQRT_2PI * np.exp(-0.5 * zs**2)
     ref_Phi = ndtr(zs)
     ref_lp = log_ndtr(zs)
     ref_imr = np.where(zs <= 0.0, SQRT_2_OVER_PI / erfcx(-zs * INV_SQRT_2), ref_phi / ref_Phi)
     tail_probe = {
+        "summary": probe_summary,
         "z_grid": zs.tolist(),
-        "exp_rel_err": (np.abs(mat[:, 0] - ref_exp) / ref_exp).tolist(),
-        "logphi_rel_err": (np.abs(mat[:, 4] - ref_lp) / np.maximum(np.abs(ref_lp), 1e-12)).tolist(),
-        "imr_rel_err": (np.abs(mat[:, 5] - ref_imr) / ref_imr).tolist(),
+        "exp_rel_err": (np.abs(mat[:, 0] - ref_exp) / np.abs(ref_exp)).tolist(),
+        "ln_rel_err": np.where(ref_ln != 0.0, np.abs(mat[:, 1] - ref_ln) / np.abs(ref_ln), 0.0).tolist(),
+        "phi_rel_err": (np.abs(mat[:, 2] - ref_phi) / np.abs(ref_phi)).tolist(),
+        "Phi_rel_err": (np.abs(mat[:, 3] - ref_Phi) / np.abs(ref_Phi)).tolist(),
+        "logphi_rel_err": np.where(ref_lp != 0.0, np.abs(mat[:, 4] - ref_lp) / np.abs(ref_lp), 0.0).tolist(),
+        "imr_rel_err": (np.abs(mat[:, 5] - ref_imr) / np.abs(ref_imr)).tolist(),
     }
 
     # 3. Interleaved 4-way benchmarks
@@ -575,6 +649,7 @@ def main() -> None:
     os_ver = subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip()
     disasm = subprocess.check_output(["otool", "-tvj", str(ARM_BIN)], text=True)
     neon_count = sum(1 for line in disasm.splitlines() if ".2d" in line or ".16b" in line)
+    instr_count = sum(1 for line in disasm.splitlines() if line.startswith("00000001"))
 
     results = {
         "system": {
@@ -584,8 +659,21 @@ def main() -> None:
             "binary_bytes": ARM_BIN.stat().st_size,
             "c_simd_bytes": C_SIMD_BIN.stat().st_size,
             "c_scalar_bytes": C_SCALAR_BIN.stat().st_size,
+            "instruction_count": instr_count,
             "neon_instruction_count": neon_count,
             "stata_version": oracle["stata_version"],
+            "tested_n": len(y_inlf),
+            "cntfrq_hz": {
+                "arm64": r2.cntfrq,
+                "c_simd": r2_simd.cntfrq,
+                "c_scalar": r2_sc.cntfrq,
+            },
+            "benchmark_protocol": {
+                "native_interleaving": "3-way rotating order (arm64, c_simd, c_scalar) per trial",
+                "python_execution": "timed separately after native benchmarks",
+                "python_tobit_scope": "point estimates only (omits OIM SEs and AMEs)",
+                "python_boot_weights": "numpy Generator(20261224) resamples (independent of native splitmix64)",
+            },
         },
         "parity": parity,
         "benchmarks": benchmarks,

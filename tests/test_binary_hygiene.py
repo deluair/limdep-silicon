@@ -12,9 +12,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 ARM_BIN = ROOT / "dist" / "limdep_arm64"
 MANIFEST = ROOT / "data" / "manifest.json"
 
-PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+")
+PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|dotfiles/bin/")
 PERSONAL_EMAIL_RE = re.compile(
     r"[A-Za-z0-9._%+-]+@(?:gmail\.com|utk\.edu|yahoo\.com|outlook\.com|icloud\.com)"
+)
+PRIVATE_HOST_RE = re.compile(r"\b(?:mm4|macmini|dulalm[45]|agentbox[23]?)\b")
+VALID_SP_LINE_RE = re.compile(
+    r"\b(?:add|sub)\s+sp,\s*sp,\s*#|\badd\s+x\d+,\s*sp,\s*#0x[1-9a-f]|\[sp(?:,|\])"
 )
 TEXT_EXTS = {".py", ".c", ".h", ".sh", ".md", ".json", ".toml", ".txt", ".yml", ".yaml", ".csv", ".do"}
 REQUIRED_NEON_OPCODES = (
@@ -83,8 +87,15 @@ def test_full_disassembly_neon_and_reg31_hygiene() -> None:
     bad_mov_sp = [line for line in disasm.splitlines() if re.search(r"\bmov\s+x\d+,\s*sp\b", line)]
     assert not bad_mov_sp, f"Forbidden `mov x*, sp` found in disassembly:\n{bad_mov_sp[:5]}"
 
-    bad_mov_xzr = [line for line in disasm.splitlines() if re.search(r"\bmov\s+[xw]\d+,\s*[xw]zr\b", line)]
-    assert not bad_mov_xzr, f"Forbidden `mov *, xzr` found in disassembly:\n{bad_mov_xzr[:5]}"
+    any_xzr = [line for line in disasm.splitlines() if re.search(r"\b[xw]zr\b", line)]
+    assert not any_xzr, f"Unexpected `xzr`/`wzr` operand found in disassembly:\n{any_xzr[:5]}"
+
+    bad_sp = [
+        line
+        for line in disasm.splitlines()
+        if re.search(r"\bsp\b", line) and not VALID_SP_LINE_RE.search(line)
+    ]
+    assert not bad_sp, f"Unexpected `sp` usage outside stack-frame ops:\n{bad_sp[:5]}"
 
     bad_long = [line for line in disasm.splitlines() if "\t.long\t" in line]
     assert not bad_long, f"Invalid/unallocated instruction words found:\n{bad_long[:5]}"
@@ -106,9 +117,9 @@ def test_zero_private_paths_emails_and_hosted_workflows() -> None:
         txt = path.read_text(encoding="utf-8", errors="ignore")
         for lineno, line in enumerate(txt.splitlines(), 1):
             if rel.as_posix() == "tests/test_binary_hygiene.py" and (
-                "PRIVATE_PATH_RE" in line or "PERSONAL_EMAIL_RE" in line
+                "PRIVATE_PATH_RE" in line or "PERSONAL_EMAIL_RE" in line or "PRIVATE_HOST_RE" in line
             ):
                 continue
-            if PRIVATE_PATH_RE.search(line) or PERSONAL_EMAIL_RE.search(line):
+            if PRIVATE_PATH_RE.search(line) or PERSONAL_EMAIL_RE.search(line) or PRIVATE_HOST_RE.search(line):
                 offenders.append(f"{rel}:{lineno}: {line.strip()}")
     assert not offenders, "Private local paths or personal emails found:\n" + "\n".join(offenders)

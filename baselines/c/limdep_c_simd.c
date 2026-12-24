@@ -620,9 +620,9 @@ static int fit_tobit_simd(
         float64x2_t wi = vld1q_f64(wt + i);
         float64x2_t ee = vld1q_f64(eta + i);
         uint64x2_t is_pos = vcgtq_f64(yi, vzero);
-        float64x2_t Phi_e, lp_c, r_c;
-        neon_norm_stats_2d(ee, NULL, &Phi_e, NULL, NULL);
-        neon_norm_stats_2d(vnegq_f64(ee), NULL, NULL, &lp_c, &r_c);
+        float64x2_t Phi_neg, lp_c, r_c;
+        neon_norm_stats_2d(vnegq_f64(ee), NULL, &Phi_neg, &lp_c, &r_c);
+        float64x2_t Phi_e = vsubq_f64(vone, Phi_neg);
         phi_acc = vfmaq_f64(phi_acc, wi, Phi_e);
         float64x2_t d_c = vmulq_f64(r_c, vsubq_f64(r_c, ee));
         float64x2_t res = vsubq_f64(vmulq_f64(vh, yi), ee);
@@ -655,12 +655,14 @@ static int fit_tobit_simd(
         for (int j = 0; j < P; ++j) Vth[j * P + j] = 1.0;
         if (lin_solve(H, Vth, P, P) != 0) return 9;
         double v_hh = Vth[K * P + K];
+        if (!isfinite(v_hh) || v_hh <= 0.0) return 9;
         for (int j = 0; j < K; ++j) {
             double bj = beta_out[j];
             double vj = sig * sig * (Vth[j * P + j] - 2.0 * bj * Vth[j * P + K] + bj * bj * v_hh);
-            se_beta_out[j] = sqrt(fmax(vj, 0.0));
+            if (!isfinite(vj) || vj <= 0.0) return 9;
+            se_beta_out[j] = sqrt(vj);
         }
-        double se_s = sig * sig * sqrt(fmax(v_hh, 0.0));
+        double se_s = sig * sig * sqrt(v_hh);
         if (se_sigma_out) *se_sigma_out = se_s;
         if (se_var_out) *se_var_out = 2.0 * sig * se_s;
     }
@@ -680,7 +682,13 @@ static int fit_heckman_2step_simd(
     double Vg[MAX_K * MAX_K];
     int rc = fit_probit_simd(s, Z, wt, N_pad, K2, max_iter, gamma_out, se_th2_out ? Vg : NULL, NULL, NULL, iters_out, eta, r_vec, h_vec);
     if (rc != 0) return rc;
-    if (se_gamma_out) for (int j = 0; j < K2; ++j) se_gamma_out[j] = sqrt(fmax(Vg[j * K2 + j], 0.0));
+    if (se_gamma_out) {
+        for (int j = 0; j < K2; ++j) {
+            double vg = Vg[j * K2 + j];
+            if (!isfinite(vg) || vg <= 0.0) return 9;
+            se_gamma_out[j] = sqrt(vg);
+        }
+    }
 
     int M2 = K1 + 1;
     memcpy(W_mat, X, (size_t)K1 * (size_t)N_pad * sizeof(double));
@@ -778,7 +786,9 @@ static int fit_heckman_2step_simd(
         for (int j = 0; j < M2; ++j) {
             double vjj = 0.0;
             for (int r = 0; r < M2; ++r) vjj += AC[j * M2 + r] * A[r * M2 + j];
-            se_th2_out[j] = sqrt(fmax(sig2 * vjj, 0.0));
+            double v = sig2 * vjj;
+            if (!isfinite(v) || v <= 0.0) return 9;
+            se_th2_out[j] = sqrt(v);
         }
     }
     return 0;
@@ -893,6 +903,24 @@ static void heckman_mle_eval_simd(
     *ll_out = hsum_2d(ll_acc);
 }
 
+static int is_spd(const double *A, int n) {
+    double L[MAX_P * MAX_P];
+    memcpy(L, A, (size_t)(n * n) * sizeof(double));
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double sum = L[i * n + j];
+            for (int k = 0; k < j; ++k) sum -= L[i * n + k] * L[j * n + k];
+            if (i == j) {
+                if (!isfinite(sum) || sum <= 0.0) return 0;
+                L[i * n + i] = sqrt(sum);
+            } else {
+                L[i * n + j] = sum / L[j * n + j];
+            }
+        }
+    }
+    return 1;
+}
+
 static int fit_heckman_mle_simd(
     const double *s, const double *y, const double *X, const double *Z, const double *wt,
     int N_pad, int K1, int K2, int max_iter,
@@ -917,11 +945,13 @@ static int fit_heckman_mle_simd(
         heckman_mle_eval_simd(s, y, X, Z, wt, N_pad, K1, K2, psi_out, &ll, grad, negH, eta, r_vec);
         memcpy(Hwork, negH, (size_t)(P * P) * sizeof(double));
         memcpy(step, grad, (size_t)P * sizeof(double));
-        if (lin_solve(Hwork, step, P, 1) != 0) return 9;
-
+        int need_lm = (lin_solve(Hwork, step, P, 1) != 0);
         double dir = 0.0;
-        for (int j = 0; j < P; ++j) dir += grad[j] * step[j];
-        if (!isfinite(dir) || dir < 0.0) {
+        if (!need_lm) {
+            for (int j = 0; j < P; ++j) dir += grad[j] * step[j];
+            if (!isfinite(dir) || dir < 0.0) need_lm = 1;
+        }
+        if (need_lm) {
             double lam_lm = 1e-3;
             int solved = 0;
             for (int tries = 0; tries < 10; ++tries) {
@@ -931,7 +961,7 @@ static int fit_heckman_mle_simd(
                 if (lin_solve(Hwork, step, P, 1) == 0) {
                     dir = 0.0;
                     for (int j = 0; j < P; ++j) dir += grad[j] * step[j];
-                    if (isfinite(dir) && dir > 0.0) { solved = 1; break; }
+                    if (isfinite(dir) && dir >= 0.0) { solved = 1; break; }
                 }
                 lam_lm *= 10.0;
             }
@@ -964,11 +994,16 @@ static int fit_heckman_mle_simd(
     }
 
     heckman_mle_eval_simd(s, y, X, Z, wt, N_pad, K1, K2, psi_out, &ll, grad, negH, eta, r_vec);
+    if (!is_spd(negH, P)) return 9;
     double V[MAX_P * MAX_P];
     memset(V, 0, (size_t)(P * P) * sizeof(double));
     for (int j = 0; j < P; ++j) V[j * P + j] = 1.0;
     if (lin_solve(negH, V, P, P) != 0) return 9;
-    for (int j = 0; j < P; ++j) se_out[j] = sqrt(fmax(V[j * P + j], 0.0));
+    for (int j = 0; j < P; ++j) {
+        double v = V[j * P + j];
+        if (!isfinite(v) || v <= 0.0) return 9;
+        se_out[j] = sqrt(v);
+    }
     *ll_out = ll;
     *iters_out = it;
     return 0;
@@ -1013,8 +1048,17 @@ int main(int argc, char **argv) {
     uint64_t mode = hdr[1], N = hdr[2], K1 = hdr[3], K2 = hdr[4], flags = hdr[5], n_reps = hdr[6], seed = hdr[7];
 
     if (mode > 7 || N < 1 || N > MAX_N) return 3;
-    if (mode != 7 && (K1 < 1 || K1 > MAX_K)) return 3;
-    if ((mode == 3 || mode == 4 || (mode == 5 && flags == 3)) && (K2 < 1 || K2 > MAX_K)) return 3;
+    if (mode == 7) {
+        if (K1 != 0 || K2 != 0) return 3;
+    } else {
+        if (K1 < 1 || K1 > MAX_K) return 3;
+        if (mode == 3 || mode == 4 || (mode == 5 && flags == 3)) {
+            if (K2 < 1 || K2 > MAX_K) return 3;
+        } else {
+            if (K2 != 0) return 3;
+        }
+    }
+    if (mode <= 4 && n_reps > 500ULL) return 3;
     if (mode == 5 && (flags > 3 || n_reps < 1 || n_reps > MAX_BOOT)) return 3;
     if (mode == 6 && (flags > 2 || n_reps < 1 || n_reps > MAX_SPECS)) return 3;
 
@@ -1043,11 +1087,19 @@ int main(int argc, char **argv) {
         for (uint64_t i = 0; i < N; ++i) if (!isfinite(payload[i])) return 8;
     }
 
-    int max_iter = (mode <= 4) ? (int)(n_reps ? n_reps : 100) : 100;
-    if (max_iter < 1 || max_iter > 500) return 3;
+    if (mode == 6) {
+        const uint64_t *masks = (const uint64_t *)(payload + N * (1ULL + K1));
+        for (uint64_t sp = 0; sp < n_reps; ++sp) {
+            uint64_t m = masks[sp];
+            if (m == 0ULL || (m >> K1) != 0ULL) return 3;
+        }
+    }
 
-    /* Pre-pad all vectors/matrices to even N_pad BEFORE compute timer */
+    int max_iter = (mode <= 4) ? (int)(n_reps ? n_reps : 100ULL) : 100;
+
+    /* Pre-pad all vectors/matrices to even N_pad BEFORE compute timer (overflow-checked) */
     uint64_t N_pad = (N + 1ULL) & ~1ULL;
+    if ((10ULL + 2ULL * K1 + K2) * N_pad * sizeof(double) > 0x80000000ULL) return 3;
     double *s_pad = NULL, *y_pad = NULL, *X_pad = NULL, *Z_pad = NULL, *z_pad = NULL;
     double *wt_unit = (double *)calloc((size_t)N_pad, sizeof(double));
     double *wt_buf  = (double *)calloc((size_t)N_pad, sizeof(double));
@@ -1096,11 +1148,23 @@ int main(int argc, char **argv) {
     if (mode == 0) {
         double V[MAX_K * MAX_K];
         rc = fit_logit_simd(y_pad, X_pad, wt_unit, (int)N_pad, (int)K1, max_iter, out_f, V, out_f + 2 * K1, &ll, &iters, eta, r_vec, h_vec);
-        if (rc == 0) for (uint64_t j = 0; j < K1; ++j) out_f[K1 + j] = sqrt(fmax(V[j * K1 + j], 0.0));
+        if (rc == 0) {
+            for (uint64_t j = 0; j < K1; ++j) {
+                double v = V[j * K1 + j];
+                if (!isfinite(v) || v <= 0.0) { rc = 9; break; }
+                out_f[K1 + j] = sqrt(v);
+            }
+        }
     } else if (mode == 1) {
         double V[MAX_K * MAX_K];
         rc = fit_probit_simd(y_pad, X_pad, wt_unit, (int)N_pad, (int)K1, max_iter, out_f, V, out_f + 2 * K1, &ll, &iters, eta, r_vec, h_vec);
-        if (rc == 0) for (uint64_t j = 0; j < K1; ++j) out_f[K1 + j] = sqrt(fmax(V[j * K1 + j], 0.0));
+        if (rc == 0) {
+            for (uint64_t j = 0; j < K1; ++j) {
+                double v = V[j * K1 + j];
+                if (!isfinite(v) || v <= 0.0) { rc = 9; break; }
+                out_f[K1 + j] = sqrt(v);
+            }
+        }
     } else if (mode == 2) {
         double sig = 0.0, se_s = 0.0, se_v = 0.0;
         rc = fit_tobit_simd(y_pad, X_pad, wt_unit, (int)N_pad, (int)K1, max_iter, out_f, &sig, out_f + K1, &se_s, &se_v, out_f + 2 * K1, &ll, &iters, eta, r_vec, h_vec);

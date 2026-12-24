@@ -20,6 +20,8 @@ from silicon.protocol import (
     MODE_HECKMAN_2STEP,
     MODE_HECKMAN_MLE,
     MODE_LOGIT,
+    MODE_MULTISPEC,
+    MODE_PROBE,
     MODE_PROBIT,
     MODE_TOBIT,
     MROZ_HECK_X_COLS,
@@ -97,12 +99,18 @@ def test_transcendentals_and_deep_tail_mills_ratio(binary: pathlib.Path) -> None
         ref_phi / ref_Phi,
     )
 
-    assert np.max(np.abs(mat[:, 0] - ref_exp) / ref_exp) < 2e-14
-    assert np.max(np.abs(mat[:, 1] - ref_ln) / np.maximum(np.abs(ref_ln), 1e-12)) < 2e-15
-    assert np.max(np.abs(mat[:, 2] - ref_phi) / np.maximum(ref_phi, 1e-300)) < 2e-14
-    assert np.max(np.abs(mat[:, 3] - ref_Phi) / np.maximum(ref_Phi, 1e-300)) < 5e-13
-    assert np.max(np.abs(mat[:, 4] - ref_lp) / np.maximum(np.abs(ref_lp), 1e-12)) < 5e-13
-    assert np.max(np.abs(mat[:, 5] - ref_imr) / ref_imr) < 2e-14
+    # True unfloored relative errors (every non-zero reference value included!)
+    assert np.max(np.abs(mat[:, 0] - ref_exp) / np.abs(ref_exp)) < 2e-14
+    ln_nz = ref_ln != 0.0
+    assert np.max(np.abs(mat[ln_nz, 1] - ref_ln[ln_nz]) / np.abs(ref_ln[ln_nz])) < 2e-15
+    assert np.max(np.abs(mat[:, 2] - ref_phi) / np.abs(ref_phi)) < 2e-14
+    assert np.max(np.abs(mat[:, 3] - ref_Phi) / np.abs(ref_Phi)) < 5e-13
+    lp_nz = ref_lp != 0.0
+    assert np.max(np.abs(mat[lp_nz, 4] - ref_lp[lp_nz]) / np.abs(ref_lp[lp_nz])) < 5e-13
+    assert np.max(np.abs(mat[:, 4] - ref_lp)) < 5e-13
+    neg_tail = zs <= 0.0
+    assert np.max(np.abs(mat[neg_tail, 4] - ref_lp[neg_tail]) / np.abs(ref_lp[neg_tail])) < 2e-15
+    assert np.max(np.abs(mat[:, 5] - ref_imr) / np.abs(ref_imr)) < 2e-14
 
     # Explicit check on extreme negative tail z = -30 (IMR ~ 30.03329637837...)
     idx_m30 = int(np.argmin(np.abs(zs - (-30.0))))
@@ -176,9 +184,10 @@ def test_tobit_parity_vs_stata(binary: pathlib.Path, mroz_data: dict) -> None:
     assert np.max(np.abs(res.values[16:23] - ref_ame) / np.maximum(np.abs(ref_ame), 1.0)) < 1e-9
 
     if binary == ARM_BIN:
-        c_res = run_binary(C_SIMD_BIN, payload)
-        assert abs(res.ll - c_res.ll) < 1e-11
-        assert np.max(np.abs(res.values - c_res.values) / np.maximum(np.abs(c_res.values), 1.0)) < 1e-13
+        for c_bin in (C_SIMD_BIN, C_SCALAR_BIN):
+            c_res = run_binary(c_bin, payload)
+            assert abs(res.ll - c_res.ll) < 1e-11
+            assert np.max(np.abs(res.values - c_res.values) / np.maximum(np.abs(c_res.values), 1.0)) < 1e-13
 
 
 @pytest.mark.parametrize("binary", ALL_BINS, ids=["arm64", "c_simd", "c_scalar"])
@@ -259,13 +268,29 @@ def test_bootstrap_and_multispec_parity_across_engines(mroz_data: dict) -> None:
         assert np.max(np.abs(r_arm.values - r_simd.values) / np.maximum(np.abs(r_simd.values), 1.0)) < 1e-11
         assert np.max(np.abs(r_arm.values - r_sc.values) / np.maximum(np.abs(r_sc.values), 1.0)) < 1e-11
 
-    # Mode 6: Multi-spec sweep parity (127 nested Probit specs)
-    masks = [((1 << 7) | m) for m in range(1, 128)]
-    payload_ms = pack_multispec(mroz_data["y_inlf"], mroz_data["X"], masks, subtype=1)
-    r_arm = run_binary(ARM_BIN, payload_ms)
-    r_simd = run_binary(C_SIMD_BIN, payload_ms)
-    assert r_arm.iters == r_simd.iters == 127
-    assert np.max(np.abs(r_arm.values - r_simd.values)) < 1e-11
+    # Mode 6: Multi-spec sweep parity across ALL THREE subtypes (Logit=0, Probit=1, Tobit=2) and ALL THREE engines!
+    masks_all = [((1 << 7) | m) for m in range(1, 128)]
+    ln_n = math.log(len(mroz_data["y_inlf"]))
+    for sub, y_vec, masks in (
+        (0, mroz_data["y_inlf"], masks_all[:16] + [255]),
+        (1, mroz_data["y_inlf"], masks_all),
+        (2, mroz_data["y_hours"], masks_all[:16] + [255]),
+    ):
+        payload_ms = pack_multispec(y_vec, mroz_data["X"], masks, subtype=sub)
+        r_arm = run_binary(ARM_BIN, payload_ms)
+        r_simd = run_binary(C_SIMD_BIN, payload_ms)
+        r_sc = run_binary(C_SCALAR_BIN, payload_ms)
+        assert r_arm.iters == r_simd.iters == r_sc.iters == len(masks)
+        assert np.max(np.abs(r_arm.values - r_simd.values)) < 1e-10, f"sweep subtype {sub} vs NEON-C mismatch"
+        assert np.max(np.abs(r_arm.values - r_sc.values)) < 1e-10, f"sweep subtype {sub} vs Scalar-C mismatch"
+        # Directly verify AIC and BIC formulas against math.log(N)
+        rows = r_arm.values.reshape(-1, 4)
+        for sp_idx, m in enumerate(masks):
+            sll, aic, bic, ks = rows[sp_idx]
+            assert int(ks) == m.bit_count()
+            kpar = ks + (1.0 if sub == 2 else 0.0)
+            assert abs(aic - (-2.0 * sll + 2.0 * kpar)) < 1e-10
+            assert abs(bic - (-2.0 * sll + ln_n * kpar)) < 1e-10
 
 
 # ==============================================================================
@@ -286,10 +311,32 @@ def test_safety_malformed_overflow_nan_separation_singularity(binary: pathlib.Pa
     bad_magic = struct.pack("<8Q", 0xDEADBEEF, 0, 10, 2, 0, 0, 50, 0) + b"\x00" * 240
     assert _run_raw_rc(binary, bad_magic) == 3
 
-    # 4. Out-of-bounds / overflow dimensions (N > MAX_N, K1 > 24, mode = 99) -> exit 3
+    # 4. Out-of-bounds / overflow dimensions across ALL modes 0..7 -> exit 3
     assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, 0, 2_000_000, 8, 0, 0, 50, 0)) == 3
     assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, 0, 100, 30, 0, 0, 50, 0)) == 3
     assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, 99, 100, 2, 0, 0, 50, 0)) == 3
+    # Non-zero / overflow K2 on Modes 0, 1, 2, 5 (flags<=2), 6 -> exit 3
+    for bad_k2 in (1, 1 << 60, (1 << 64) - 1):
+        for m in (MODE_LOGIT, MODE_PROBIT, MODE_TOBIT):
+            assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, m, 10, 2, bad_k2, 0, 50, 0) + b"\x00" * 240) == 3
+        assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, MODE_BOOTSTRAP, 10, 2, bad_k2, 1, 5, 42) + b"\x00" * 240) == 3
+        assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, MODE_MULTISPEC, 10, 2, bad_k2, 1, 1, 0) + b"\x00" * 248) == 3
+    # Invalid K2 (0 or > MAX_K or overflow) on Modes 3, 4, 5 (flags==3) -> exit 3
+    for bad_k2 in (0, 25, 1 << 60):
+        for m in (MODE_HECKMAN_2STEP, MODE_HECKMAN_MLE):
+            assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, m, 10, 2, bad_k2, 0, 50, 0) + b"\x00" * 400) == 3
+        assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, MODE_BOOTSTRAP, 10, 2, bad_k2, 3, 5, 42) + b"\x00" * 400) == 3
+    # Non-zero / overflow K1 or K2 on Mode 7 (Probe) -> exit 3
+    assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, MODE_PROBE, 4, 1, 0, 0, 0, 0) + b"\x00" * 32) == 3
+    assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, MODE_PROBE, 4, 0, 1, 0, 0, 0) + b"\x00" * 32) == 3
+    assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, MODE_PROBE, 4, 1 << 60, 1 << 60, 0, 0, 0) + b"\x00" * 32) == 3
+    # 64-bit n_reps wraparound ((1 << 32) + 50) on Modes 0..4 -> exit 3 (must not narrow to int 50!)
+    assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, MODE_LOGIT, 10, 2, 0, 0, (1 << 32) + 50, 0) + b"\x00" * 240) == 3
+    assert _run_raw_rc(binary, struct.pack("<8Q", MAGIC_IN, MODE_HECKMAN_MLE, 10, 2, 2, 0, (1 << 32) + 50, 0) + b"\x00" * 480) == 3
+    # Invalid Mode 6 sweep masks (0, bit >= K1, high bit set) -> exit 3
+    for bad_mask in (0, 1 << 8, (1 << 63) | 1):
+        bad_ms = pack_multispec(mroz_data["y_inlf"], mroz_data["X"], [bad_mask], subtype=1)
+        assert _run_raw_rc(binary, bad_ms) == 3
 
     # 5. Truncated payload (short by 8 bytes) -> exit 3
     valid_logit = pack_single(MODE_LOGIT, mroz_data["y_inlf"], mroz_data["X"])
@@ -315,14 +362,14 @@ def test_safety_malformed_overflow_nan_separation_singularity(binary: pathlib.Pa
     X_col = np.column_stack([mroz_data["X"][:, 0], mroz_data["X"][:, 0], np.ones(len(mroz_data["y_inlf"]))])
     assert _run_raw_rc(binary, pack_single(MODE_PROBIT, mroz_data["y_inlf"], X_col)) == 9
 
-    # 9. Perfect separation in Logit & Probit -> non-zero exit (9 or 10)
+    # 9. Perfect separation in Logit & Probit -> deterministic exit 9
     x_sep = np.linspace(-5.0, 5.0, 100)
     y_sep = (x_sep > 0.0).astype(np.float64)
     X_sep = np.column_stack([x_sep, np.ones_like(x_sep)])
     rc_sep_l = _run_raw_rc(binary, pack_single(MODE_LOGIT, y_sep, X_sep, n_reps=50))
     rc_sep_p = _run_raw_rc(binary, pack_single(MODE_PROBIT, y_sep, X_sep, n_reps=50))
-    assert rc_sep_l in (9, 10), f"Expected non-zero separation exit for Logit, got {rc_sep_l}"
-    assert rc_sep_p in (9, 10), f"Expected non-zero separation exit for Probit, got {rc_sep_p}"
+    assert rc_sep_l == 9, f"Expected deterministic exit 9 on Logit separation, got {rc_sep_l}"
+    assert rc_sep_p == 9, f"Expected deterministic exit 9 on Probit separation, got {rc_sep_p}"
 
     # 10. Non-convergence (max_iter = 1) -> exit 10
     assert _run_raw_rc(binary, pack_single(MODE_LOGIT, mroz_data["y_inlf"], mroz_data["X"], n_reps=1)) == 10

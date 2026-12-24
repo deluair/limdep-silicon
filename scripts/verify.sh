@@ -46,10 +46,12 @@ NEON_COUNT=$(otool -tvj dist/limdep_arm64 | grep -c '\.2d\|\.16b' || true)
 echo "NEON SIMD instruction count: ${NEON_COUNT}"
 test "$NEON_COUNT" -ge 250
 MOV_SP=$(otool -tvj dist/limdep_arm64 | grep -cE '\bmov\s+x[0-9]+,\s*sp\b' || true)
-MOV_XZR=$(otool -tvj dist/limdep_arm64 | grep -cE '\bmov\s+[xw][0-9]+,\s*[xw]zr\b' || true)
-echo "Reg-31 audit: mov x*,sp=${MOV_SP}, mov *,xzr=${MOV_XZR}"
+ANY_XZR=$(otool -tvj dist/limdep_arm64 | grep -cE '\b[xw]zr\b' || true)
+BAD_SP=$(otool -tvj dist/limdep_arm64 | grep -E '\bsp\b' | grep -cvE '\b(add|sub)[[:space:]]+sp,[[:space:]]*sp,[[:space:]]*#|\badd[[:space:]]+x[0-9]+,[[:space:]]*sp,[[:space:]]*#0x[1-9a-f]|\[sp(,|\])' || true)
+echo "Reg-31 audit: mov x*,sp=${MOV_SP}, any xzr/wzr=${ANY_XZR}, unexpected sp=${BAD_SP}"
 test "$MOV_SP" -eq 0
-test "$MOV_XZR" -eq 0
+test "$ANY_XZR" -eq 0
+test "$BAD_SP" -eq 0
 
 echo "=== Gate 4: Full Parity, Deep-Tail & Safety Pytest Suite ==="
 PYTHONPATH="$ROOT" uv run --with pytest --with numpy --with pandas --with scipy --with statsmodels pytest -v tests/
@@ -61,10 +63,8 @@ else
     uvx ruff check silicon/ scripts/ tests/
 fi
 
-echo "=== Gate 6: Local-Only CI Cost Guard (Zero Hosted GitHub Actions) ==="
+echo "=== Gate 6: Local-Only CI Guard (Zero Hosted GitHub Actions) ==="
 test ! -d "$ROOT/.github/workflows"
-if [ -x "$HOME/dotfiles/bin/gh-actions-cost-guard" ]; then
-    "$HOME/dotfiles/bin/gh-actions-cost-guard" "$ROOT"
-fi
+test -z "$(find "$ROOT" -maxdepth 3 -path '*/.github/workflows/*' 2>/dev/null || true)"
 
 echo "ALL 6 GATES PASSED!"
