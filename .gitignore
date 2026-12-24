@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+baselines/c/limdep_c
+baselines/c/limdep_c_simd
+.DS_Store
