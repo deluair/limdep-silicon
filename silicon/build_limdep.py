@@ -223,7 +223,9 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
         1.23033935480374942e03,
     )
     cody2.extend(struct.pack("<dd", 2.15311535474403846e-8, 2.15311535474403846e-8))
-    for cv, dv in zip(c_vals, d_vals, strict=True):
+    if len(c_vals) != len(d_vals):
+        raise ValueError("Cody Table II numerator/denominator length mismatch")
+    for cv, dv in zip(c_vals, d_vals):
         cody2.extend(struct.pack("<dd", cv, cv))
         cody2.extend(struct.pack("<dd", dv, dv))
     asm.add_rodata("c_cody2", bytes(cody2), align=16)
