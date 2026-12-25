@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 ARM_BIN = ROOT / "dist" / "limdep_arm64"
 MANIFEST = ROOT / "data" / "manifest.json"
 
-PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|dotfiles/bin/")
+PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|dotfiles/bin/")
 PERSONAL_EMAIL_RE = re.compile(
     r"[A-Za-z0-9._%+-]+@(?:gmail\.com|utk\.edu|yahoo\.com|outlook\.com|icloud\.com)"
 )

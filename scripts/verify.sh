@@ -30,10 +30,11 @@ for entry in manifest["files"]:
 print(f"Verified {len(manifest['files'])} pinned manifest SHA-256 receipts (read-only).")
 EOF
 
-echo "=== Gate 2: Rebuild Raw ARM64+NEON Mach-O & Both Matched C Baselines ==="
+echo "=== Gate 2: Rebuild Raw ARM64+NEON Mach-O & Both Fair C Baselines (Strict IEEE-754) ==="
 PYTHONPATH="$ROOT" python3 silicon/build_limdep.py
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/limdep_c.c -o baselines/c/limdep_c -lm
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/limdep_c_simd.c -o baselines/c/limdep_c_simd -lm
+echo "Built Fair-C baselines with strict IEEE-754 (-O3 -mcpu=native, zero -ffast-math): limdep_c=$(stat -f%z baselines/c/limdep_c) B, limdep_c_simd=$(stat -f%z baselines/c/limdep_c_simd) B"
 
 echo "=== Gate 3: Binary Hygiene (<= 64 KiB, nm -u empty, codesign -vvv, reg-31 & NEON scan) ==="
 SIZE=$(stat -f%z dist/limdep_arm64)
@@ -55,6 +56,53 @@ test "$BAD_SP" -eq 0
 
 echo "=== Gate 4: Full Parity, Deep-Tail & Safety Pytest Suite ==="
 PYTHONPATH="$ROOT" uv run --with pytest --with numpy --with pandas --with scipy --with statsmodels pytest -v tests/
+
+echo "=== Gate 4b: Live Fair-C (-O3 -mcpu=native) 5-Rep Parity & Ratio Receipt ==="
+PYTHONPATH="$ROOT" uv run --with numpy --with pandas python3 - <<'EOF'
+import pathlib, statistics, subprocess, tempfile
+import numpy as np
+from silicon.protocol import (
+    MODE_HECKMAN_2STEP, MODE_HECKMAN_MLE, MODE_LOGIT, MODE_PROBIT, MODE_TOBIT,
+    MROZ_HECK_X_COLS, MROZ_HECK_Z_COLS, MROZ_X_COLS,
+    design_matrix, load_mroz, pack_heckman, pack_single, unpack_output,
+)
+root = pathlib.Path(".")
+arm, simd = root / "dist/limdep_arm64", root / "baselines/c/limdep_c_simd"
+df = load_mroz(root / "data/mroz.csv")
+X = design_matrix(df, MROZ_X_COLS)
+y_inlf = df["inlf"].to_numpy(dtype=np.float64)
+y_hours = df["hours"].to_numpy(dtype=np.float64)
+Xh = design_matrix(df, MROZ_HECK_X_COLS)
+Zh = design_matrix(df, MROZ_HECK_Z_COLS)
+y_w = df["lwage"].fillna(0.0).to_numpy(dtype=np.float64)
+cases = [
+    ("logit", pack_single(MODE_LOGIT, y_inlf, X)),
+    ("probit", pack_single(MODE_PROBIT, y_inlf, X)),
+    ("tobit", pack_single(MODE_TOBIT, y_hours, X)),
+    ("heckman_2step", pack_heckman(MODE_HECKMAN_2STEP, y_inlf, y_w, Xh, Zh)),
+    ("heckman_mle", pack_heckman(MODE_HECKMAN_MLE, y_inlf, y_w, Xh, Zh)),
+]
+for name, payload in cases:
+    ta, tc = [], []
+    with tempfile.TemporaryDirectory() as td:
+        inp, outp = pathlib.Path(td) / "in.bin", pathlib.Path(td) / "out.bin"
+        inp.write_bytes(payload)
+        subprocess.run([str(arm), str(inp), str(outp)], check=True)
+        ra0 = unpack_output(outp.read_bytes())
+        subprocess.run([str(simd), str(inp), str(outp)], check=True)
+        rc0 = unpack_output(outp.read_bytes())
+        for rep in range(5):
+            pair = ((arm, ta), (simd, tc)) if rep % 2 == 0 else ((simd, tc), (arm, ta))
+            for b, dst in pair:
+                subprocess.run([str(b), str(inp), str(outp)], check=True)
+                dst.append(unpack_output(outp.read_bytes()).compute_ms)
+    ma, mc = statistics.median(ta), statistics.median(tc)
+    diff = np.abs(ra0.values - rc0.values)
+    max_abs = float(np.max(diff))
+    max_rel = float(np.max(diff / np.maximum(np.abs(rc0.values), 1.0)))
+    assert max_rel < 1e-12, f"{name} FP64 parity exceeded 1e-12: {max_rel:.2e}"
+    print(f"  {name:14s}: ARM64={ma:.3f}ms | Fair-C={mc:.3f}ms | ratio={mc/ma:.2f}x | max_abs={max_abs:.2e} max_rel={max_rel:.2e}")
+EOF
 
 echo "=== Gate 5: Static Lint (ruff) ==="
 if command -v ruff >/dev/null 2>&1; then

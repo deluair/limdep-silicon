@@ -1,11 +1,13 @@
 /*
- * limdep_c_simd.c — Matched ARM64 NEON-Intrinsics C baseline (<arm_neon.h>)
+ * limdep_c_simd.c — Fair Matched ARM64 NEON-Intrinsics C baseline (<arm_neon.h>)
  *
- * Uses the EXACT SAME algorithmic design as dist/limdep_arm64:
+ * Compiled with `clang -O3 -mcpu=native -Wall -Wextra -Werror ... -lm` (strict IEEE-754,
+ * NEVER -ffast-math). Uses the EXACT SAME algorithmic design and loop nests as dist/limdep_arm64:
  *   - 2-wide NEON FP64 exp_2d (range reduction + degree-11 Horner FMA)
  *   - 2-wide NEON FP64 ln_2d (exponent extraction + degree-19 odd-series Horner FMA)
- *   - 2-wide NEON FP64 erfcx_2d (branchless Cody Table I/II + Laplace CF tail guard)
- *   - 2-wide NEON FP64 column-major linear predictor, gradient, and Hessian passes
+ *   - 2-wide NEON FP64 norm_stats_2d (branchless Cody Table I/II + Laplace CF tail guard)
+ *   - 2-wide NEON FP64 column-major linear predictor, gradient, and Hessian passes with
+ *     `restrict` pointers and 4x float64x2_t FMA accumulators (matching Clang strict-FP rules)
  *   - Zero-padded even N_pad = (N + 1) & ~1 scratch copy prepared BEFORE compute timer
  */
 
@@ -190,7 +192,7 @@ static inline double hsum_2d(float64x2_t v) {
     return vaddvq_f64(v);
 }
 
-static int lin_solve(double *A, double *B, int n, int nrhs) {
+static int lin_solve(double * restrict A, double * restrict B, int n, int nrhs) {
     double max_diag = 0.0;
     for (int i = 0; i < n; ++i) {
         double d = fabs(A[i * n + i]);
@@ -235,13 +237,22 @@ static inline uint64_t splitmix64(uint64_t *state) {
     return z ^ (z >> 31);
 }
 
-/* Compute eta[0..N_pad-1] = X * beta in 2-wide NEON */
-static void neon_matvec(const double *X, const double *beta, double *eta, int N_pad, int K) {
+/* Compute eta[0..N_pad-1] = X * beta in 2-wide NEON (restrict + 4x unrolled, strict IEEE-754) */
+static void neon_matvec(
+    const double * restrict X, const double * restrict beta, double * restrict eta, int N_pad, int K
+) {
     memset(eta, 0, (size_t)N_pad * sizeof(double));
     for (int j = 0; j < K; ++j) {
         float64x2_t bj = vdupq_n_f64(beta[j]);
-        const double *xj = X + (size_t)j * N_pad;
-        for (int i = 0; i < N_pad; i += 2) {
+        const double * restrict xj = X + (size_t)j * N_pad;
+        int i = 0;
+        for (; i + 8 <= N_pad; i += 8) {
+            vst1q_f64(eta + i,     vfmaq_f64(vld1q_f64(eta + i),     bj, vld1q_f64(xj + i)));
+            vst1q_f64(eta + i + 2, vfmaq_f64(vld1q_f64(eta + i + 2), bj, vld1q_f64(xj + i + 2)));
+            vst1q_f64(eta + i + 4, vfmaq_f64(vld1q_f64(eta + i + 4), bj, vld1q_f64(xj + i + 4)));
+            vst1q_f64(eta + i + 6, vfmaq_f64(vld1q_f64(eta + i + 6), bj, vld1q_f64(xj + i + 6)));
+        }
+        for (; i < N_pad; i += 2) {
             float64x2_t e = vld1q_f64(eta + i);
             float64x2_t x = vld1q_f64(xj + i);
             vst1q_f64(eta + i, vfmaq_f64(e, bj, x));
@@ -249,28 +260,48 @@ static void neon_matvec(const double *X, const double *beta, double *eta, int N_
     }
 }
 
-/* Compute g[j] = X[:,j]' r and H[j,l] = sum_i h[i]*X[j,i]*X[l,i] in 2-wide NEON */
+/* Compute g[j] = X[:,j]' r and H[j,l] = sum_i h[i]*X[j,i]*X[l,i] in 2-wide NEON
+ * (restrict + 4x float64x2_t FMA accumulators matching strict IEEE-754 rules) */
 static void neon_accum_gH(
-    const double *X, const double *r_vec, const double *h_vec, int N_pad, int K,
-    double *g, double *H, int H_stride
+    const double * restrict X, const double * restrict r_vec, const double * restrict h_vec,
+    int N_pad, int K, double * restrict g, double * restrict H, int H_stride
 ) {
+    float64x2_t vzero = vdupq_n_f64(0.0);
     for (int j = 0; j < K; ++j) {
-        const double *xj = X + (size_t)j * N_pad;
+        const double * restrict xj = X + (size_t)j * N_pad;
         if (g) {
-            float64x2_t acc = vdupq_n_f64(0.0);
-            for (int i = 0; i < N_pad; i += 2)
-                acc = vfmaq_f64(acc, vld1q_f64(r_vec + i), vld1q_f64(xj + i));
-            g[j] = hsum_2d(acc);
+            float64x2_t a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+            int i = 0;
+            for (; i + 8 <= N_pad; i += 8) {
+                a0 = vfmaq_f64(a0, vld1q_f64(r_vec + i),     vld1q_f64(xj + i));
+                a1 = vfmaq_f64(a1, vld1q_f64(r_vec + i + 2), vld1q_f64(xj + i + 2));
+                a2 = vfmaq_f64(a2, vld1q_f64(r_vec + i + 4), vld1q_f64(xj + i + 4));
+                a3 = vfmaq_f64(a3, vld1q_f64(r_vec + i + 6), vld1q_f64(xj + i + 6));
+            }
+            for (; i < N_pad; i += 2)
+                a0 = vfmaq_f64(a0, vld1q_f64(r_vec + i), vld1q_f64(xj + i));
+            g[j] = hsum_2d(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)));
         }
         if (H) {
             for (int l = j; l < K; ++l) {
-                const double *xl = X + (size_t)l * N_pad;
-                float64x2_t acc = vdupq_n_f64(0.0);
-                for (int i = 0; i < N_pad; i += 2) {
-                    float64x2_t hx = vmulq_f64(vld1q_f64(h_vec + i), vld1q_f64(xj + i));
-                    acc = vfmaq_f64(acc, hx, vld1q_f64(xl + i));
+                const double * restrict xl = X + (size_t)l * N_pad;
+                float64x2_t a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+                int i = 0;
+                for (; i + 8 <= N_pad; i += 8) {
+                    float64x2_t hx0 = vmulq_f64(vld1q_f64(h_vec + i),     vld1q_f64(xj + i));
+                    float64x2_t hx1 = vmulq_f64(vld1q_f64(h_vec + i + 2), vld1q_f64(xj + i + 2));
+                    float64x2_t hx2 = vmulq_f64(vld1q_f64(h_vec + i + 4), vld1q_f64(xj + i + 4));
+                    float64x2_t hx3 = vmulq_f64(vld1q_f64(h_vec + i + 6), vld1q_f64(xj + i + 6));
+                    a0 = vfmaq_f64(a0, hx0, vld1q_f64(xl + i));
+                    a1 = vfmaq_f64(a1, hx1, vld1q_f64(xl + i + 2));
+                    a2 = vfmaq_f64(a2, hx2, vld1q_f64(xl + i + 4));
+                    a3 = vfmaq_f64(a3, hx3, vld1q_f64(xl + i + 6));
                 }
-                double v = hsum_2d(acc);
+                for (; i < N_pad; i += 2) {
+                    float64x2_t hx = vmulq_f64(vld1q_f64(h_vec + i), vld1q_f64(xj + i));
+                    a0 = vfmaq_f64(a0, hx, vld1q_f64(xl + i));
+                }
+                double v = hsum_2d(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)));
                 H[j * H_stride + l] = v;
                 H[l * H_stride + j] = v;
             }
@@ -278,11 +309,29 @@ static void neon_accum_gH(
     }
 }
 
+/* 4x-accumulator strict-FP dot(a * b, c) for Tobit H[j,K] and Heckman 2S M[j,k] */
+static inline double neon_dot3_4acc(
+    const double * restrict a, const double * restrict b, const double * restrict c, int N_pad
+) {
+    float64x2_t vzero = vdupq_n_f64(0.0);
+    float64x2_t a0 = vzero, a1 = vzero, a2 = vzero, a3 = vzero;
+    int i = 0;
+    for (; i + 8 <= N_pad; i += 8) {
+        a0 = vfmaq_f64(a0, vmulq_f64(vld1q_f64(a + i),     vld1q_f64(b + i)),     vld1q_f64(c + i));
+        a1 = vfmaq_f64(a1, vmulq_f64(vld1q_f64(a + i + 2), vld1q_f64(b + i + 2)), vld1q_f64(c + i + 2));
+        a2 = vfmaq_f64(a2, vmulq_f64(vld1q_f64(a + i + 4), vld1q_f64(b + i + 4)), vld1q_f64(c + i + 4));
+        a3 = vfmaq_f64(a3, vmulq_f64(vld1q_f64(a + i + 6), vld1q_f64(b + i + 6)), vld1q_f64(c + i + 6));
+    }
+    for (; i < N_pad; i += 2)
+        a0 = vfmaq_f64(a0, vmulq_f64(vld1q_f64(a + i), vld1q_f64(b + i)), vld1q_f64(c + i));
+    return hsum_2d(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)));
+}
+
 /* ---------- Mode 0: NEON Logit MLE ---------- */
 static int fit_logit_simd(
-    const double *y, const double *X, const double *wt, int N_pad, int K, int max_iter,
-    double *beta, double *V_out, double *ame_out, double *ll_out, int *iters_out,
-    double *eta, double *r_vec, double *h_vec
+    const double * restrict y, const double * restrict X, const double * restrict wt, int N_pad, int K, int max_iter,
+    double * restrict beta, double * restrict V_out, double * restrict ame_out, double * restrict ll_out, int * restrict iters_out,
+    double * restrict eta, double * restrict r_vec, double * restrict h_vec
 ) {
     double H[MAX_K * MAX_K], Hwork[MAX_K * MAX_K], g[MAX_K], step[MAX_K], b_try[MAX_K];
     memset(beta, 0, (size_t)K * sizeof(double));
@@ -333,7 +382,8 @@ static int fit_logit_simd(
                 tacc = vfmaq_f64(tacc, wi, lli);
             }
             double ll_try = hsum_2d(tacc);
-            if (isfinite(ll_try) && ll_try >= ll - 1e-12) { ok_ls = 1; break; }
+            double ll_tol = fmax(1e-12, 1e-13 * fabs(ll));
+            if (isfinite(ll_try) && ll_try >= ll - ll_tol) { ok_ls = 1; break; }
             alpha *= 0.5;
         }
         if (!ok_ls) return 9;
@@ -387,9 +437,9 @@ static int fit_logit_simd(
 
 /* ---------- Mode 1: NEON Probit MLE ---------- */
 static int fit_probit_simd(
-    const double *y, const double *X, const double *wt, int N_pad, int K, int max_iter,
-    double *beta, double *V_out, double *ame_out, double *ll_out, int *iters_out,
-    double *eta, double *r_vec, double *h_vec
+    const double * restrict y, const double * restrict X, const double * restrict wt, int N_pad, int K, int max_iter,
+    double * restrict beta, double * restrict V_out, double * restrict ame_out, double * restrict ll_out, int * restrict iters_out,
+    double * restrict eta, double * restrict r_vec, double * restrict h_vec
 ) {
     double H[MAX_K * MAX_K], Hwork[MAX_K * MAX_K], g[MAX_K], step[MAX_K], b_try[MAX_K];
     memset(beta, 0, (size_t)K * sizeof(double));
@@ -430,7 +480,8 @@ static int fit_probit_simd(
                 tacc = vfmaq_f64(tacc, vld1q_f64(wt + i), lp);
             }
             double ll_try = hsum_2d(tacc);
-            if (isfinite(ll_try) && ll_try >= ll - 1e-12) { ok_ls = 1; break; }
+            double ll_tol = fmax(1e-12, 1e-13 * fabs(ll));
+            if (isfinite(ll_try) && ll_try >= ll - ll_tol) { ok_ls = 1; break; }
             alpha *= 0.5;
         }
         if (!ok_ls) return 9;
@@ -480,10 +531,10 @@ static int fit_probit_simd(
 
 /* ---------- Mode 2: NEON Tobit MLE (Olsen parameterization) ---------- */
 static int fit_tobit_simd(
-    const double *y, const double *X, const double *wt, int N_pad, int K, int max_iter,
-    double *beta_out, double *sigma_out, double *se_beta_out, double *se_sigma_out,
-    double *se_var_out, double *ame_out, double *ll_out, int *iters_out,
-    double *eta, double *r_vec, double *h_vec
+    const double * restrict y, const double * restrict X, const double * restrict wt, int N_pad, int K, int max_iter,
+    double * restrict beta_out, double * restrict sigma_out, double * restrict se_beta_out, double * restrict se_sigma_out,
+    double * restrict se_var_out, double * restrict ame_out, double * restrict ll_out, int * restrict iters_out,
+    double * restrict eta, double * restrict r_vec, double * restrict h_vec
 ) {
     int P = K + 1;
     double XtX[MAX_K * MAX_K], Xty[MAX_K];
@@ -552,13 +603,7 @@ static int fit_tobit_simd(
         H[K * P + K] = hsum_2d(hhh_acc);
         /* H[j, K] = -sum_{y>0} w_i y_i X[j,i] */
         for (int j = 0; j < K; ++j) {
-            const double *xj = X + (size_t)j * N_pad;
-            float64x2_t acc = vzero;
-            for (int i = 0; i < N_pad; i += 2) {
-                float64x2_t yi = vld1q_f64(y + i);
-                acc = vfmaq_f64(acc, vmulq_f64(vld1q_f64(wt + i), yi), vld1q_f64(xj + i));
-            }
-            double v = -hsum_2d(acc);
+            double v = -neon_dot3_4acc(wt, y, X + (size_t)j * N_pad, N_pad);
             H[j * P + K] = v;
             H[K * P + j] = v;
         }
@@ -642,11 +687,7 @@ static int fit_tobit_simd(
         neon_accum_gH(X, NULL, h_vec, N_pad, K, NULL, H, P);
         H[K * P + K] = hsum_2d(hhh_acc);
         for (int j = 0; j < K; ++j) {
-            const double *xj = X + (size_t)j * N_pad;
-            float64x2_t acc = vzero;
-            for (int i = 0; i < N_pad; i += 2)
-                acc = vfmaq_f64(acc, vmulq_f64(vld1q_f64(wt + i), vld1q_f64(y + i)), vld1q_f64(xj + i));
-            double v = -hsum_2d(acc);
+            double v = -neon_dot3_4acc(wt, y, X + (size_t)j * N_pad, N_pad);
             H[j * P + K] = v;
             H[K * P + j] = v;
         }
@@ -673,11 +714,11 @@ static int fit_tobit_simd(
 
 /* ---------- Mode 3: NEON Heckman 2-Step ---------- */
 static int fit_heckman_2step_simd(
-    const double *s, const double *y, const double *X, const double *Z, const double *wt,
+    const double * restrict s, const double * restrict y, const double * restrict X, const double * restrict Z, const double * restrict wt,
     int N_pad, int K1, int K2, int max_iter,
-    double *th2_out, double *se_th2_out, double *gamma_out, double *se_gamma_out,
-    double *rho_out, double *sigma_out, int *iters_out,
-    double *eta, double *r_vec, double *h_vec, double *lam_buf, double *del_buf, double *W_mat
+    double * restrict th2_out, double * restrict se_th2_out, double * restrict gamma_out, double * restrict se_gamma_out,
+    double * restrict rho_out, double * restrict sigma_out, int * restrict iters_out,
+    double * restrict eta, double * restrict r_vec, double * restrict h_vec, double * restrict lam_buf, double * restrict del_buf, double * restrict W_mat
 ) {
     double Vg[MAX_K * MAX_K];
     int rc = fit_probit_simd(s, Z, wt, N_pad, K2, max_iter, gamma_out, se_th2_out ? Vg : NULL, NULL, NULL, iters_out, eta, r_vec, h_vec);
@@ -754,14 +795,9 @@ static int fit_heckman_2step_simd(
         double C[(MAX_K + 1) * (MAX_K + 1)], M[(MAX_K + 1) * MAX_K];
         neon_accum_gH(W_mat, NULL, r_vec, N_pad, M2, NULL, C, M2);
         for (int j = 0; j < M2; ++j) {
-            const double *wj = W_mat + (size_t)j * N_pad;
-            for (int k = 0; k < K2; ++k) {
-                const double *zk = Z + (size_t)k * N_pad;
-                float64x2_t acc = vzero;
-                for (int i = 0; i < N_pad; i += 2)
-                    acc = vfmaq_f64(acc, vmulq_f64(vld1q_f64(del_buf + i), vld1q_f64(wj + i)), vld1q_f64(zk + i));
-                M[j * K2 + k] = hsum_2d(acc);
-            }
+            const double * restrict wj = W_mat + (size_t)j * N_pad;
+            for (int k = 0; k < K2; ++k)
+                M[j * K2 + k] = neon_dot3_4acc(del_buf, wj, Z + (size_t)k * N_pad, N_pad);
         }
         double MV[(MAX_K + 1) * MAX_K];
         for (int j = 0; j < M2; ++j)
@@ -796,10 +832,10 @@ static int fit_heckman_2step_simd(
 
 /* ---------- Mode 4: NEON Heckman Full MLE ---------- */
 static void heckman_mle_eval_simd(
-    const double *s, const double *y, const double *X, const double *Z, const double *wt,
-    int N_pad, int K1, int K2, const double *psi,
-    double *ll_out, double *grad, double *negH,
-    double *zg_buf, double *xb_buf
+    const double * restrict s, const double * restrict y, const double * restrict X, const double * restrict Z, const double * restrict wt,
+    int N_pad, int K1, int K2, const double * restrict psi,
+    double * restrict ll_out, double * restrict grad, double * restrict negH,
+    double * restrict zg_buf, double * restrict xb_buf
 ) {
     int P = K1 + K2 + 2;
     int idx_a = K1 + K2, idx_t = K1 + K2 + 1;
@@ -922,10 +958,10 @@ static int is_spd(const double *A, int n) {
 }
 
 static int fit_heckman_mle_simd(
-    const double *s, const double *y, const double *X, const double *Z, const double *wt,
+    const double * restrict s, const double * restrict y, const double * restrict X, const double * restrict Z, const double * restrict wt,
     int N_pad, int K1, int K2, int max_iter,
-    double *psi_out, double *se_out, double *ll_out, int *iters_out,
-    double *eta, double *r_vec, double *h_vec, double *lam_buf, double *del_buf, double *W_mat
+    double * restrict psi_out, double * restrict se_out, double * restrict ll_out, int * restrict iters_out,
+    double * restrict eta, double * restrict r_vec, double * restrict h_vec, double * restrict lam_buf, double * restrict del_buf, double * restrict W_mat
 ) {
     int P = K1 + K2 + 2;
     double th2[MAX_K + 1], gamma1[MAX_K], rho2s = 0.0, sig2s = 1.0;

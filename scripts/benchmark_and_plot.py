@@ -330,12 +330,12 @@ def make_plot(results: dict) -> None:
     x = np.arange(len(labels))
     w = 0.20
     ax1.bar(x - 1.5 * w, arm_v, w, label="Raw ARM64 NEON (32.4 KiB)", color="#38BDF8")
-    ax1.bar(x - 0.5 * w, simd_v, w, label="NEON-C (-O3 <arm_neon.h>)", color="#A78BFA")
-    ax1.bar(x + 0.5 * w, sc_v, w, label="Scalar C (-O3 -lm)", color="#F59E0B")
+    ax1.bar(x - 0.5 * w, simd_v, w, label="Fair NEON-C (-O3 -mcpu=native)", color="#A78BFA")
+    ax1.bar(x + 0.5 * w, sc_v, w, label="Scalar C (-O3 -mcpu=native -lm)", color="#F59E0B")
     ax1.bar(x + 1.5 * w, py_v, w, label="Python (statsmodels / SciPy)", color="#64748B")
 
     ax1.set_yscale("log")
-    ax1.set_ylim(0.06, 1500.0)
+    ax1.set_ylim(0.03, 1500.0)
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, fontsize=7.6)
     ax1.set_ylabel("Compute-Only Median Time (ms, log scale)", fontsize=9.5, fontweight="bold")
@@ -379,18 +379,21 @@ def make_plot(results: dict) -> None:
     ax2.grid(True, which="major", color="#1E293B", linestyle="--", linewidth=0.7)
     ax2.legend(loc="upper right", fontsize=7.5, frameon=True, facecolor="#131A26", edgecolor="#263042")
 
+    cpu_label = results["system"]["cpu"]
     fig.suptitle(
-        "limdep-silicon: Logit, Probit, Tobit & Heckman MLE in 32.4 KiB Raw ARM64 NEON (Apple M5)",
+        f"limdep-silicon: Logit, Probit, Tobit & Heckman MLE in 32.4 KiB Raw ARM64 NEON ({cpu_label})",
         fontsize=13,
         fontweight="bold",
         y=0.96,
         color="#F8FAFC",
     )
+    arm_mhz = results["system"]["cntfrq_hz"]["arm64"] / 1e6
+    c_ghz = results["system"]["cntfrq_hz"]["c_simd"] / 1e9
     fig.text(
         0.5,
         0.025,
-        "Panel A labels show ARM64 compute speedup vs Python. 3-way native interleaving via CNTVCT_EL0 normalized by CNTFRQ_EL0 "
-        "(24 MHz ARM64 SDK 14.0; 1 GHz C baselines); Python timed separately (Mroz 1987, N=753).",
+        f"Panel A labels show ARM64 compute speedup vs Python. 3-way native interleaving via CNTVCT_EL0 normalized by CNTFRQ_EL0 "
+        f"({arm_mhz:.0f} MHz ARM64 SDK 14.0; {c_ghz:.0f} GHz C baselines); Python timed separately (Mroz 1987, N=753).",
         ha="center",
         fontsize=8.0,
         color="#94A3B8",
@@ -411,14 +414,24 @@ def main() -> None:
     masks = [((1 << 7) | m) for m in range(1, 128)]
 
     # 1. Exact parity summary vs StataNow 19.5 SE + both C baselines
-    r0 = run_binary(ARM_BIN, pack_single(MODE_LOGIT, y_inlf, X))
-    r1 = run_binary(ARM_BIN, pack_single(MODE_PROBIT, y_inlf, X))
+    p_log = pack_single(MODE_LOGIT, y_inlf, X)
+    p_prb = pack_single(MODE_PROBIT, y_inlf, X)
     p_tob = pack_single(MODE_TOBIT, y_hours, X)
-    r2 = run_binary(ARM_BIN, p_tob)
-    r2_simd = run_binary(C_SIMD_BIN, p_tob)
-    r2_sc = run_binary(C_SCALAR_BIN, p_tob)
-    r3 = run_binary(ARM_BIN, pack_heckman(MODE_HECKMAN_2STEP, y_inlf, y_w, Xh, Zh))
-    r4 = run_binary(ARM_BIN, pack_heckman(MODE_HECKMAN_MLE, y_inlf, y_w, Xh, Zh))
+    p_h2s = pack_heckman(MODE_HECKMAN_2STEP, y_inlf, y_w, Xh, Zh)
+    p_hml = pack_heckman(MODE_HECKMAN_MLE, y_inlf, y_w, Xh, Zh)
+    r0, r0_simd = run_binary(ARM_BIN, p_log), run_binary(C_SIMD_BIN, p_log)
+    r1, r1_simd = run_binary(ARM_BIN, p_prb), run_binary(C_SIMD_BIN, p_prb)
+    r2, r2_simd, r2_sc = run_binary(ARM_BIN, p_tob), run_binary(C_SIMD_BIN, p_tob), run_binary(C_SCALAR_BIN, p_tob)
+    r3, r3_simd = run_binary(ARM_BIN, p_h2s), run_binary(C_SIMD_BIN, p_h2s)
+    r4, r4_simd = run_binary(ARM_BIN, p_hml), run_binary(C_SIMD_BIN, p_hml)
+
+    def _c_simd_diff(a_res, c_res) -> dict:
+        diff = np.abs(a_res.values - c_res.values)
+        rel = diff / np.maximum(np.abs(c_res.values), 1.0)
+        return {
+            "max_abs_diff_vs_c_simd": float(np.max(diff)),
+            "max_rel_diff_vs_c_simd": float(np.max(rel)),
+        }
 
     def _arr(d: dict, prefix: str, cols: list[str]) -> np.ndarray:
         return np.array([d[f"{prefix}:{c}"] for c in cols])
@@ -442,6 +455,7 @@ def main() -> None:
             "max_dbeta": float(np.max(np.abs(r0.values[:8] - _arr(oracle["models"]["logit"]["coefs"], "inlf", MROZ_X_COLS + ["_cons"])))),
             "max_dse": float(np.max(np.abs(r0.values[8:16] - _arr(oracle["models"]["logit"]["ses"], "inlf", MROZ_X_COLS + ["_cons"])))),
             "max_dame": float(np.max(np.abs(r0.values[16:23] - np.array([oracle["ames"]["logit"]["dydx"][c] for c in MROZ_X_COLS])))),
+            **_c_simd_diff(r0, r0_simd),
             "iters": r0.iters,
         },
         "probit": {
@@ -451,6 +465,7 @@ def main() -> None:
             "max_dbeta": float(np.max(np.abs(r1.values[:8] - _arr(oracle["models"]["probit"]["coefs"], "inlf", MROZ_X_COLS + ["_cons"])))),
             "max_dse": float(np.max(np.abs(r1.values[8:16] - _arr(oracle["models"]["probit"]["ses"], "inlf", MROZ_X_COLS + ["_cons"])))),
             "max_dame": float(np.max(np.abs(r1.values[16:23] - np.array([oracle["ames"]["probit"]["dydx"][c] for c in MROZ_X_COLS])))),
+            **_c_simd_diff(r1, r1_simd),
             "iters": r1.iters,
         },
         "tobit": {
@@ -477,7 +492,7 @@ def main() -> None:
             ),
             "max_grad_beta_arm": _tobit_max_grad_beta(r2.values[:8], float(r2.values[24])),
             "max_grad_beta_stata": _tobit_max_grad_beta(stata_tob_b, stata_tob_sig),
-            "max_rel_diff_vs_c_simd": float(np.max(np.abs(r2.values - r2_simd.values) / np.maximum(np.abs(r2_simd.values), 1.0))),
+            **_c_simd_diff(r2, r2_simd),
             "max_rel_diff_vs_c_scalar": float(np.max(np.abs(r2.values - r2_sc.values) / np.maximum(np.abs(r2_sc.values), 1.0))),
             "iters": r2.iters,
         },
@@ -513,6 +528,7 @@ def main() -> None:
             "abs_drho": float(abs(r3.values[26] - oracle["models"]["heckman_2step"]["extra"]["rho"])),
             "abs_dsigma": float(abs(r3.values[27] - oracle["models"]["heckman_2step"]["extra"]["sigma"])),
             "abs_dlambda": float(abs(r3.values[28] - oracle["models"]["heckman_2step"]["extra"]["lambda"])),
+            **_c_simd_diff(r3, r3_simd),
             "iters": r3.iters,
         },
         "heckman_mle": {
@@ -547,6 +563,7 @@ def main() -> None:
                     )
                 )
             ),
+            **_c_simd_diff(r4, r4_simd),
             "iters": r4.iters,
         },
     }
